@@ -83,6 +83,39 @@ class RSIIndicator(BaseAnalyzer):
 
         return errors
 
+    @staticmethod
+    def _compute_wilder_rsi(price_series: List[float], period: int) -> List[Optional[float]]:
+        values: List[Optional[float]] = [None] * len(price_series)
+        if len(price_series) < period + 1:
+            return values
+
+        gains: List[float] = []
+        losses: List[float] = []
+        for previous, current in zip(price_series, price_series[1:]):
+            change = current - previous
+            gains.append(max(change, 0.0))
+            losses.append(max(-change, 0.0))
+
+        avg_gain = sum(gains[:period]) / period
+        avg_loss = sum(losses[:period]) / period
+
+        def calculate(gain: float, loss: float) -> float:
+            if loss == 0:
+                return 100.0 if gain > 0 else 50.0
+            if gain == 0:
+                return 0.0
+            rs = gain / loss
+            return 100.0 - (100.0 / (1.0 + rs))
+
+        values[period] = calculate(avg_gain, avg_loss)
+        for index in range(period + 1, len(price_series)):
+            gain = gains[index - 1]
+            loss = losses[index - 1]
+            avg_gain = ((avg_gain * (period - 1)) + gain) / period
+            avg_loss = ((avg_loss * (period - 1)) + loss) / period
+            values[index] = calculate(avg_gain, avg_loss)
+        return values
+
     def analyze(self, context: AnalysisContext, config: Dict[str, Any]) -> AnalysisResult:
         """Run RSI analysis on the given context.
 
@@ -100,8 +133,6 @@ class RSIIndicator(BaseAnalyzer):
         Returns:
             AnalysisResult with RSI values and signals
         """
-        import pandas as pd
-
         length = config.get("length", 14)
         source = config.get("source", "close")
         overbought = config.get("overbought", 70)
@@ -143,17 +174,8 @@ class RSIIndicator(BaseAnalyzer):
                     series=[],
                 )
 
-            df = pd.DataFrame({"close": price_series})
-
-            # Compute RSI using Wilder's smoothing
-            delta = df["close"].diff()
-            gain = (delta.where(delta > 0, 0)).rolling(window=length).mean()
-            loss = (-delta.where(delta < 0, 0)).rolling(window=length).mean()
-            rs = gain / loss
-            rsi = 100 - (100 / (1 + rs))
-
-            # Return series (last 20 values, dropna first)
-            rsi_series = rsi.dropna().tolist()[-20:]
+            rsi_values = self._compute_wilder_rsi(price_series, length)
+            rsi_series = [value for value in rsi_values if value is not None]
 
             # For Current mode, check RSI level on latest closed candle
             signals: List[Dict[str, Any]] = []
@@ -206,14 +228,15 @@ class RSIIndicator(BaseAnalyzer):
                     prev_rsi = rsi_series[i - 1]
                     curr_rsi = rsi_series[i]
 
-                    candle = candles[i] if i < len(candles) else candles[-1]
+                    candle_index = i + length
+                    candle = candles[candle_index] if candle_index < len(candles) else candles[-1]
                     candle_price = float(candle.get("close", 0))
 
                     # Bullish crossover: RSI crosses above oversold
                     if prev_rsi < oversold and curr_rsi >= oversold:
                         signals.append({
-                            "timestamp": candle.get("close_time", 0) if i < len(candles) else 0,
-                            "candle_index": i,
+                            "timestamp": candle.get("close_time", 0),
+                            "candle_index": candle_index,
                             "type": "rsi_bullish_cross",
                             "direction": "bullish",
                             "price": candle_price,
@@ -229,8 +252,8 @@ class RSIIndicator(BaseAnalyzer):
                     # Bearish crossover: RSI crosses below overbought
                     if prev_rsi > overbought and curr_rsi <= overbought:
                         signals.append({
-                            "timestamp": candle.get("close_time", 0) if i < len(candles) else 0,
-                            "candle_index": i,
+                            "timestamp": candle.get("close_time", 0),
+                            "candle_index": candle_index,
                             "type": "rsi_bearish_cross",
                             "direction": "bearish",
                             "price": candle_price,

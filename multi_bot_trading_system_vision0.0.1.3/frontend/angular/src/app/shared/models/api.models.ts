@@ -41,8 +41,16 @@ export interface WalletResponse {
   timestamp: string;
 }
 
+export interface RsiPoint {
+  timestamp: number;
+  value: number;
+}
+
 export interface IndicatorsResponse {
   rsi: number[];
+  rsi_data?: RsiPoint[];
+  indicator?: string;
+  period?: number;
   macd: number[];
   ema: number[];
   timeframe: string;

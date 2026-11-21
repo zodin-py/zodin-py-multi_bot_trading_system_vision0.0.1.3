@@ -27,6 +27,7 @@ export class AnalysisComponent implements OnInit {
   @Input() symbol = 'BTCUSDT';
   @Input() timeframe = '1h';
   @Output() signalsChange = new EventEmitter<AnalysisSignal[]>();
+  @Output() rsiSelectionChange = new EventEmitter<boolean>();
 
   readonly categories: { key: AnalyzerCategory; label: string }[] = [
     { key: 'indicators', label: 'Indikatoren' },
@@ -104,6 +105,7 @@ export class AnalysisComponent implements OnInit {
       ...this.selected,
       { analyzer_id: analyzer.id, mode: 'current', config: {} },
     ];
+    this.emitRsiSelection();
     this.api.getAnalyzerMetadata(analyzer.id).subscribe({
       next: (metadata) => {
         this.catalog = {
@@ -150,6 +152,7 @@ export class AnalysisComponent implements OnInit {
     const { [analyzerId]: _removed, ...remainingResults } = this.analysisResults;
     this.analysisResults = remainingResults;
     this.emitSignals();
+    this.emitRsiSelection();
   }
 
   removeAll(): void {
@@ -157,6 +160,7 @@ export class AnalysisComponent implements OnInit {
     this.analysisResults = {};
     this.errors = [];
     this.emitSignals();
+    this.emitRsiSelection();
   }
 
   runAnalysis(): void {
@@ -210,6 +214,12 @@ export class AnalysisComponent implements OnInit {
   private emitSignals(): void {
     this.signalsChange.emit(
       Object.values(this.analysisResults).flatMap((result) => result.signals ?? []),
+    );
+  }
+
+  private emitRsiSelection(): void {
+    this.rsiSelectionChange.emit(
+      this.selected.some((item) => item.analyzer_id === 'indicator.rsi'),
     );
   }
 }

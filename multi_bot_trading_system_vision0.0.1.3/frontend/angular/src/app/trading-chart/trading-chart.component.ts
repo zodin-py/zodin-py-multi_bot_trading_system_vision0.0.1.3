@@ -15,6 +15,7 @@ import {
   ColorType,
   CrosshairMode,
   HistogramSeries,
+  LineSeries,
   createChart,
   createSeriesMarkers,
   type IChartApi,
@@ -26,7 +27,7 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts';
 
-import { AnalysisSignal, CandleData } from '../shared/models/api.models';
+import { AnalysisSignal, CandleData, RsiPoint } from '../shared/models/api.models';
 import { ChartDrawingToolbarComponent } from '../chart-drawing-toolbar/chart-drawing-toolbar.component';
 
 @Component({
@@ -41,6 +42,8 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
   @Input() analysisSignals: AnalysisSignal[] = [];
   @Input() symbol = '';
   @Input() timeframe = '';
+  @Input() rsiData: RsiPoint[] = [];
+  @Input() rsiEnabled = false;
   @ViewChild('chartContainer', { static: true })
   private chartContainer!: ElementRef<HTMLDivElement>;
 
@@ -53,6 +56,7 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
   private chart?: IChartApi;
   private candleSeries?: ISeriesApi<'Candlestick'>;
   private volumeSeries?: ISeriesApi<'Histogram'>;
+  private rsiSeries?: ISeriesApi<'Line'>;
   private markerPlugin?: ISeriesMarkersPluginApi<Time>;
   private currentPriceLine?: ReturnType<ISeriesApi<'Candlestick'>['createPriceLine']>;
   private renderedCandles: CandleData[] = [];
@@ -75,6 +79,8 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
   ngOnChanges(_changes: SimpleChanges): void {
     this.updateData();
     this.updateMarkers();
+    this.syncRsiPane();
+    this.updateRsiData();
   }
 
   ngOnDestroy(): void {
@@ -185,6 +191,8 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
       visible: false,
     });
 
+    this.syncRsiPane();
+
     this.chart.subscribeCrosshairMove((param) => {
       const candle = this.candleSeries ? param.seriesData.get(this.candleSeries) : undefined;
       if (candle && 'open' in candle && 'high' in candle && 'low' in candle && 'close' in candle) {
@@ -246,6 +254,121 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
     this.volumeSeries?.setData(this.renderedCandles.map((candle) => this.toVolumePoint(candle)));
     this.activeCandle = this.renderedCandles[this.renderedCandles.length - 1] ?? null;
     this.updatePriceLine();
+    this.updateRsiData();
+  }
+
+  private syncRsiPane(): void {
+    if (!this.chart) return;
+
+    if (!this.rsiEnabled) {
+      if (this.rsiSeries) {
+        this.chart.removeSeries(this.rsiSeries);
+        this.rsiSeries = undefined;
+      }
+      if (this.chart.panes().length > 1) this.chart.removePane(1);
+      this.chart.panes()[0]?.setStretchFactor(1);
+      return;
+    }
+
+    if (this.rsiSeries) return;
+
+    const panes = this.chart.panes();
+    panes[0]?.setStretchFactor(3);
+    const rsiPane = this.chart.addPane(true);
+    rsiPane.setStretchFactor(1);
+    this.rsiSeries = this.chart.addSeries(LineSeries, {
+      color: '#a855f7',
+      lineWidth: 2,
+      priceLineVisible: true,
+      lastValueVisible: true,
+      title: 'RSI 14',
+      autoscaleInfoProvider: () => ({
+        priceRange: { minValue: 0, maxValue: 100 },
+      }),
+    }, 1);
+    this.chart.priceScale('right', 1).applyOptions({
+      autoScale: false,
+      scaleMargins: { top: 0.08, bottom: 0.08 },
+    });
+
+    for (const [price, title, color] of [
+      [70, '70', '#ef4444'],
+      [50, '50', '#94a3b8'],
+      [30, '30', '#22c55e'],
+    ] as const) {
+      this.rsiSeries.createPriceLine({
+        price,
+        color,
+        lineWidth: 1,
+        lineStyle: 2,
+        axisLabelVisible: true,
+        title,
+      });
+    }
+    this.updateRsiData();
+  }
+
+  private updateRsiData(): void {
+    if (!this.rsiEnabled || !this.rsiSeries) {
+      this.rsiSeries?.setData([]);
+      return;
+    }
+    const points = new Map<number, number>();
+    const rsiPoints = this.rsiData.length > 0
+      ? this.rsiData
+      : this.calculateRsiFallback();
+    for (const point of rsiPoints) {
+      if (!Number.isFinite(point.value) || point.timestamp <= 0) continue;
+      const timestamp = Math.floor(point.timestamp / 1000) as UTCTimestamp;
+      points.set(timestamp, Math.max(0, Math.min(100, point.value)));
+    }
+    this.rsiSeries.setData(
+      Array.from(points.entries())
+        .sort(([left], [right]) => left - right)
+        .map(([timestamp, value]) => ({ time: timestamp as UTCTimestamp, value })),
+    );
+  }
+
+  private calculateRsiFallback(): RsiPoint[] {
+    if (this.candles.length < 15) return [];
+
+    const period = 14;
+    const gains: number[] = [];
+    const losses: number[] = [];
+
+    for (let i = 1; i < this.candles.length; i++) {
+      const change = this.candles[i].close - this.candles[i - 1].close;
+      gains.push(Math.max(change, 0));
+      losses.push(Math.max(-change, 0));
+    }
+
+    let averageGain = gains.slice(0, period).reduce((sum, value) => sum + value, 0) / period;
+    let averageLoss = losses.slice(0, period).reduce((sum, value) => sum + value, 0) / period;
+    const points: RsiPoint[] = [];
+
+    const addPoint = (index: number): void => {
+      let value = 50;
+      if (averageLoss === 0) {
+        value = averageGain > 0 ? 100 : 50;
+      } else if (averageGain === 0) {
+        value = 0;
+      } else {
+        const rs = averageGain / averageLoss;
+        value = 100 - (100 / (1 + rs));
+      }
+      points.push({
+        timestamp: this.candles[index].open_time,
+        value,
+      });
+    };
+
+    addPoint(period);
+    for (let i = period + 1; i < this.candles.length; i++) {
+      averageGain = ((averageGain * (period - 1)) + gains[i - 1]) / period;
+      averageLoss = ((averageLoss * (period - 1)) + losses[i - 1]) / period;
+      addPoint(i);
+    }
+    return points;
   }
 
   private updatePriceLine(): void {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Dict, List, Optional
 
 import ccxt
@@ -20,7 +21,7 @@ class IndicatorService:
     indicator arrays locally via pandas.
     """
 
-    def __init__(self, lookback: int = 50) -> None:
+    def __init__(self, lookback: int = 1000) -> None:
         self._lookback = lookback
         # RSI parameters come from config (length + source), e.g. length=14, source=close
         self._rsi_params: Dict[str, Any] = dict(config.INDICATOR_PARAMS.get('rsi', {}))
@@ -76,7 +77,7 @@ class IndicatorService:
         return mapping.get(tf_lower, "1h")
 
     def get_indicators(self, coin: str, timeframe: str = "1h") -> Optional[Dict[str, Any]]:
-        """Return last 20 values for RSI, MACD, EMA.
+        """Return historical indicator values and the latest MACD/EMA values.
 
         Returns dict with arrays for rsi, macd, signal, hist, ema, plus metadata.
         """
@@ -87,7 +88,7 @@ class IndicatorService:
 
             tf = self._normalize_timeframe(timeframe)
 
-            # Fetch ~50 candles (cached exchange instances — see _get_binance)
+            # Fetch the chart's complete available history (cached exchange instances).
             exchange = self._get_binance()
             try:
                 raw = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=self._lookback)
@@ -96,20 +97,34 @@ class IndicatorService:
                 bybit = self._get_bybit()
                 raw = bybit.fetch_ohlcv(symbol, timeframe=timeframe, limit=self._lookback)
 
-            if len(raw) < 30:
+            if len(raw) < self._rsi_length + 1:
+                return None
+
+            raw = self._normalize_ohlcv(raw)
+            if len(raw) < self._rsi_length + 1:
                 return None
 
             # Compute indicators — RSI uses the configured length + source
-            closes = self._extract_source_series(raw)
+            source = self._rsi_source
+            closes = self._extract_source_series(raw, source)
             df = pd.DataFrame({"close": closes})
 
             # Compute indicators
-            rsi_vals = self._compute_rsi(df["close"], period=self._rsi_length)
+            rsi_by_index = self._compute_rsi_values(df["close"], period=self._rsi_length)
+            rsi_data = [
+                {"timestamp": int(candle[0]), "value": round(rsi_by_index[index], 2)}
+                for index, candle in enumerate(raw)
+                if rsi_by_index[index] is not None
+            ]
+            rsi_vals = [point["value"] for point in rsi_data]
             macd_vals, signal_vals, hist_vals = self._compute_macd(df["close"])
             ema_vals = self._compute_ema(df["close"])
 
             return {
                 "rsi": rsi_vals,
+                "rsi_data": rsi_data,
+                "period": self._rsi_length,
+                "indicator": "RSI",
                 "macd": macd_vals,
                 "signal": signal_vals,
                 "hist": hist_vals,
@@ -139,14 +154,67 @@ class IndicatorService:
         return [float(c[idx]) for c in raw]
 
     @staticmethod
+    def _normalize_ohlcv(raw: List[List[float]]) -> List[List[float]]:
+        """Remove invalid rows, sort chronologically, and deduplicate timestamps."""
+        normalized: Dict[int, List[float]] = {}
+        for candle in raw:
+            if not isinstance(candle, (list, tuple)) or len(candle) < 6:
+                continue
+            try:
+                timestamp = int(candle[0])
+                values = [float(value) for value in candle[:6]]
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if timestamp <= 0 or not all(math.isfinite(value) for value in values[1:]):
+                continue
+            normalized[timestamp] = [timestamp, *values[1:]]
+        return [normalized[timestamp] for timestamp in sorted(normalized)]
+
+    @staticmethod
+    def _compute_rsi_values(closes: pd.Series, period: int = 14) -> List[Optional[float]]:
+        """Compute RSI using Wilder smoothing, one value per input candle."""
+        values = closes.tolist()
+        rsi_values: List[Optional[float]] = [None] * len(values)
+        if len(values) < period + 1:
+            return rsi_values
+
+        gains: List[float] = []
+        losses: List[float] = []
+        for previous, current in zip(values, values[1:]):
+            if not math.isfinite(previous) or not math.isfinite(current):
+                gains.append(0.0)
+                losses.append(0.0)
+                continue
+            change = current - previous
+            gains.append(max(change, 0.0))
+            losses.append(max(-change, 0.0))
+
+        avg_gain = sum(gains[:period]) / period
+        avg_loss = sum(losses[:period]) / period
+
+        def calculate(gain: float, loss: float) -> float:
+            if loss == 0:
+                return 100.0 if gain > 0 else 50.0
+            if gain == 0:
+                return 0.0
+            rs = gain / loss
+            return 100.0 - (100.0 / (1.0 + rs))
+
+        rsi_values[period] = calculate(avg_gain, avg_loss)
+        for index in range(period + 1, len(values)):
+            gain = gains[index - 1]
+            loss = losses[index - 1]
+            avg_gain = ((avg_gain * (period - 1)) + gain) / period
+            avg_loss = ((avg_loss * (period - 1)) + loss) / period
+            rsi_values[index] = calculate(avg_gain, avg_loss)
+
+        return rsi_values
+
+    @staticmethod
     def _compute_rsi(closes: pd.Series, period: int = 14) -> List[float]:
         """Compute RSI using Wilder's smoothing."""
-        delta = closes.diff()
-        gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-        rs = gain / loss
-        rsi = 100 - (100 / (1 + rs))
-        return rsi.dropna().tolist()[-20:]
+        values = IndicatorService._compute_rsi_values(closes, period)
+        return [value for value in values if value is not None]
 
     @staticmethod
     def _compute_macd(

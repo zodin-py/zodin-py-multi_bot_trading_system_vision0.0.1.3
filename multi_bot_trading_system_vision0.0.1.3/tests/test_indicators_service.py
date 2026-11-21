@@ -1,5 +1,6 @@
 """Tests for indicators service."""
 import pytest
+import pandas as pd
 from unittest.mock import MagicMock, patch
 
 from backend.services.indicators_service import IndicatorService
@@ -9,8 +10,8 @@ class TestIndicatorsService:
     """Tests for IndicatorService."""
 
     @patch('backend.services.indicators_service.ccxt.binance')
-    def test_get_indicators_returns_20_values(self, mock_binance):
-        """Verify indicators service returns exactly 20 values for RSI, MACD, EMA."""
+    def test_get_indicators_returns_full_rsi_history(self, mock_binance):
+        """Verify RSI returns one timestamped value per calculable historical candle."""
         # Setup mock exchange
         mock_exchange = MagicMock()
         mock_binance.return_value = mock_exchange
@@ -43,9 +44,13 @@ class TestIndicatorsService:
         assert 'ema' in result
         assert 'timeframe' in result
         assert 'symbol' in result
+        assert 'rsi_data' in result
+        assert result['period'] == 14
 
-        # Verify exactly 20 values each
-        assert len(result['rsi']) == 20, f"Expected 20 RSI values, got {len(result['rsi'])}"
+        # RSI has one value per candle after the 14-period initialization.
+        assert len(result['rsi']) == 36, f"Expected 36 RSI values, got {len(result['rsi'])}"
+        assert len(result['rsi_data']) == len(result['rsi'])
+        assert all(set(point) == {'timestamp', 'value'} for point in result['rsi_data'])
         assert len(result['macd']) == 20, f"Expected 20 MACD values, got {len(result['macd'])}"
         assert len(result['signal']) == 20, f"Expected 20 signal values, got {len(result['signal'])}"
         assert len(result['hist']) == 20, f"Expected 20 hist values, got {len(result['hist'])}"
@@ -106,3 +111,13 @@ class TestIndicatorsService:
         assert IndicatorService._normalize_timeframe('4h') == '4h'
         assert IndicatorService._normalize_timeframe('1d') == '1d'
         assert IndicatorService._normalize_timeframe('invalid') == '1h'  # default
+
+    def test_wilder_rsi_matches_reference_edge_cases(self):
+        rising = list(range(1, 31))
+        values = IndicatorService._compute_rsi_values(
+            pd.Series(rising),
+            period=14,
+        )
+        calculated = [value for value in values if value is not None]
+        assert len(calculated) == 16
+        assert calculated[-1] == 100.0

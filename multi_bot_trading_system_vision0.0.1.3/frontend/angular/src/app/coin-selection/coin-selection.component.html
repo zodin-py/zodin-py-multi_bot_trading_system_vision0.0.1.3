@@ -97,6 +97,8 @@
           [symbol]="chartData.symbol"
           [timeframe]="chartData.timeframe"
           [analysisSignals]="analysisSignals"
+          [rsiData]="rsiData"
+          [rsiEnabled]="rsiEnabled"
         ></app-trading-chart>
 
         <app-analysis
@@ -104,6 +106,7 @@
           [symbol]="chartData.symbol"
           [timeframe]="chartData.timeframe"
           (signalsChange)="onAnalysisSignalsChange($event)"
+          (rsiSelectionChange)="onRsiSelectionChange($event)"
         ></app-analysis>
 
         <!-- Chart Footer / Info -->
