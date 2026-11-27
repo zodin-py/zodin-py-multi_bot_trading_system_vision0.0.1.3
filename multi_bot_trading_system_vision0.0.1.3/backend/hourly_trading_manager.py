@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from backend import config
-from backend.services.risk_manager import (
+from backend.services.Start_signal import (
     BERLIN,
     RiskManager,
     calculate_daily_performance,

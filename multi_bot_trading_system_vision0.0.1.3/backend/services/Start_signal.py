@@ -190,8 +190,8 @@ class RiskManager:
                 pass
 
         reasons = []
-        if usdc_balance > float(getattr(config.config, "RISK_USDC_STOP", 25.0)):
-            reasons.append(f"USDC-Wallet-Bestand {usdc_balance:.2f} USDC ist größer als 25.00 USDC")
+        if usdc_balance < float(getattr(config.config, "RISK_USDC_STOP", 25.0)):
+            reasons.append(f"USDC-Wallet-Bestand {usdc_balance:.2f} USDC ist kleiner als 25.00 USDC")
         if profit_percent > float(getattr(config.config, "RISK_DAILY_PROFIT_STOP_PERCENT", 6.0)):
             reasons.append(f"Tagesgewinn {profit_percent:.2f}% ist größer als 6.00%")
         if loss_percent > float(getattr(config.config, "RISK_DAILY_LOSS_STOP_PERCENT", 3.0)):
