@@ -122,14 +122,6 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
     this.chart = undefined;
   }
 
-  zoomIn(): void {
-    this.changeBarSpacing(1.25);
-  }
-
-  zoomOut(): void {
-    this.changeBarSpacing(0.8);
-  }
-
   goToLive(): void {
     this.chart?.timeScale().scrollToRealTime();
   }
