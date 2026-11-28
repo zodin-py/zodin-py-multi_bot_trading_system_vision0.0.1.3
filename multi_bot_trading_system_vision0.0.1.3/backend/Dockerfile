@@ -40,8 +40,8 @@ EXPOSE 5000
 
 # Create non-root user
 RUN useradd -m -u 1000 appuser \
-    && mkdir -p /app/trades \
-    && chown appuser:appuser /app/trades
+    && mkdir -p /app/trades /app/data/backtests \
+    && chown -R appuser:appuser /app/trades /app/data
 USER appuser
 
 # Start the API-only server

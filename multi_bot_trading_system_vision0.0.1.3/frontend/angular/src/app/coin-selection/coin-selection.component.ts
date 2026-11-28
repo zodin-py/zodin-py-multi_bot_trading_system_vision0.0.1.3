@@ -14,7 +14,13 @@ import {
   CandleData,
   CandleChartData,
   CoinSelectionResponse,
+  IndicatorsResponse,
+  RsiPoint,
+  BacktestStrategy,
+  BacktestResult,
   ReplayResponse,
+  BacktestTrade,
+  CandleData,
 } from '../shared/models/api.models';
 
 @Component({
@@ -239,6 +245,11 @@ export class CoinSelectionComponent implements OnInit, OnDestroy {
 
   onRsiSelectionChange(enabled: boolean): void {
     this.rsiEnabled = enabled;
+    if (!enabled) {
+      this.rsiData = [];
+      return;
+    }
+    this.fetchRsiData();
   }
 
   openManualPosition(side: 'long' | 'short'): void {
