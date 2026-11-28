@@ -26,6 +26,9 @@ import {
   RunAnalysisResponse,
   CandlestickPattern,
   DojiDetails,
+  BacktestCatalogResponse,
+  BacktestResult,
+  ReplayResponse,
 } from '../models/api.models';
 
 @Injectable({ providedIn: 'root' })
@@ -147,5 +150,30 @@ export class ApiService {
   /** Run selected analyzers on candle data. */
   runAnalysis(request: AnalysisRunRequest): Observable<RunAnalysisResponse> {
     return this.http.post<RunAnalysisResponse>('/api/analysis/run', request);
+  }
+
+  getBacktestCatalog(): Observable<BacktestCatalogResponse> {
+    return this.http.get<BacktestCatalogResponse>('/api/backtest/catalog');
+  }
+
+  runBacktest(request: Record<string, unknown>): Observable<{ success: boolean; backtest_id: string; status: string }> {
+    return this.http.post<{ success: boolean; backtest_id: string; status: string }>(
+      '/api/backtest/run',
+      request,
+    );
+  }
+
+  getBacktest(backtestId: string): Observable<BacktestResult & { success: boolean }> {
+    return this.http.get<BacktestResult & { success: boolean }>(`/api/backtest/${encodeURIComponent(backtestId)}`);
+  }
+
+  getReplay(
+    symbol: string,
+    timeframe: string,
+    cursor: number,
+  ): Observable<ReplayResponse> {
+    return this.http.get<ReplayResponse>(`/api/replay/${encodeURIComponent(symbol)}/${encodeURIComponent(timeframe)}`, {
+      params: { cursor: cursor.toString() },
+    });
   }
 }

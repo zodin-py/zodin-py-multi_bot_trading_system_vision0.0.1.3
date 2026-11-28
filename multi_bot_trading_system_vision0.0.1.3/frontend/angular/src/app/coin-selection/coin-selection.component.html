@@ -65,6 +65,143 @@
       <p *ngIf="error" class="mb-3 rounded bg-red-950/50 px-3 py-2 text-sm text-red-300">
         {{ error }}
       </p>
+      <div class="mb-4 rounded-xl border border-slate-700 bg-slate-900/60 p-4">
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="rounded border border-slate-600 px-3 py-2 text-sm"
+            [class.bg-blue-700]="replayEnabled"
+            (click)="toggleReplay()"
+          >
+            {{ replayEnabled ? 'Replay aktiv' : 'Replay-Modus' }}
+          </button>
+          <ng-container *ngIf="replayEnabled">
+            <button type="button" class="rounded border border-slate-600 px-3 py-2" (click)="replayStart()" title="Zum Anfang">|&lt;</button>
+            <button type="button" class="rounded border border-slate-600 px-3 py-2" (click)="replayPrevious()" title="Eine Kerze zurück">&lt;</button>
+            <button type="button" class="rounded bg-green-700 px-3 py-2" (click)="toggleReplayPlayback()">
+              {{ replayPlaying ? 'Pause' : 'Play' }}
+            </button>
+            <button type="button" class="rounded border border-slate-600 px-3 py-2" (click)="replayNext()" title="Eine Kerze vor">&gt;</button>
+            <button type="button" class="rounded border border-slate-600 px-3 py-2" (click)="replayEnd()" title="Zum Ende">&gt;|</button>
+            <select
+              class="rounded border border-slate-600 bg-slate-800 px-2 py-2"
+              [ngModel]="replaySpeed"
+              (ngModelChange)="onReplaySpeedChange($event)"
+            >
+              <option [ngValue]="0.5">0.5x</option>
+              <option [ngValue]="1">1x</option>
+              <option [ngValue]="2">2x</option>
+              <option [ngValue]="5">5x</option>
+              <option [ngValue]="10">10x</option>
+              <option [ngValue]="20">20x</option>
+            </select>
+            <span class="text-sm text-slate-400">
+              Kerze {{ replayIndex + 1 }} / {{ allCandles.length || chartData.candle_count }}
+            </span>
+            <div class="mt-2 flex w-full flex-wrap items-end gap-2 border-t border-slate-700 pt-3">
+              <label class="text-xs text-slate-400">
+                Größe
+                <input class="ml-1 w-20 rounded border border-slate-600 bg-slate-800 px-2 py-1 text-white" type="number" min="0.0001" step="0.0001" [(ngModel)]="manualSize">
+              </label>
+              <label class="text-xs text-slate-400">
+                Stop-Loss
+                <input class="ml-1 w-24 rounded border border-slate-600 bg-slate-800 px-2 py-1 text-white" type="number" [(ngModel)]="manualStopLoss">
+              </label>
+              <label class="text-xs text-slate-400">
+                Take-Profit
+                <input class="ml-1 w-24 rounded border border-slate-600 bg-slate-800 px-2 py-1 text-white" type="number" [(ngModel)]="manualTakeProfit">
+              </label>
+              <button type="button" class="rounded bg-green-700 px-3 py-2" (click)="openManualPosition('long')">BUY / LONG</button>
+              <button type="button" class="rounded bg-red-700 px-3 py-2" (click)="openManualPosition('short')">SELL / SHORT</button>
+              <button *ngIf="manualPosition" type="button" class="rounded border border-slate-600 px-3 py-2" (click)="closeManualPosition()">Position schließen</button>
+              <span *ngIf="manualPosition" class="text-sm text-slate-300">
+                Entry {{ manualPosition.entryPrice | number:'1.2-8' }} · U/P&L {{ getManualUnrealizedPnl() | number:'1.2-8' }}
+              </span>
+            </div>
+          </ng-container>
+        </div>
+      </div>
+
+      <div class="mb-4 grid gap-3 rounded-xl border border-slate-700 bg-slate-900/60 p-4 md:grid-cols-5">
+        <label class="text-sm text-slate-400">
+          Strategie
+          <select
+            class="mt-1 w-full rounded border border-slate-600 bg-slate-800 px-2 py-2 text-white"
+            [ngModel]="selectedStrategy"
+            (ngModelChange)="selectStrategy($event)"
+          >
+            <option *ngFor="let strategy of backtestStrategies" [ngValue]="strategy.id">
+              {{ strategy.name }}
+            </option>
+          </select>
+        </label>
+        <label class="text-sm text-slate-400">
+          Startkapital
+          <input class="mt-1 w-full rounded border border-slate-600 bg-slate-800 px-2 py-2 text-white" type="number" [(ngModel)]="initialCapital" min="1">
+        </label>
+        <label class="text-sm text-slate-400">
+          Gebühr
+          <input class="mt-1 w-full rounded border border-slate-600 bg-slate-800 px-2 py-2 text-white" type="number" [(ngModel)]="commission" min="0" step="0.0001">
+        </label>
+        <div class="md:col-span-2">
+          <span class="text-sm text-slate-400">Strategieparameter</span>
+          <div class="mt-1 flex flex-wrap gap-2">
+            <label *ngFor="let key of strategyParams | keyvalue" class="text-xs text-slate-400">
+              {{ key.key }}
+              <input
+                class="ml-1 w-20 rounded border border-slate-600 bg-slate-800 px-2 py-1 text-white"
+                [type]="key.value === false || key.value === true ? 'checkbox' : 'number'"
+                [(ngModel)]="strategyParams[key.key]"
+              >
+            </label>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="rounded bg-green-700 px-4 py-2 font-semibold disabled:opacity-50 md:col-span-5"
+          (click)="runBacktest()"
+          [disabled]="backtestRunning || !selectedStrategy"
+        >
+          {{ backtestRunning ? 'Backtest läuft…' : 'Backtest starten' }}
+        </button>
+      </div>
+
+      <div *ngIf="backtestResult" class="mb-4 rounded-xl border border-slate-700 bg-slate-900/60 p-4">
+        <p *ngIf="backtestResult.status === 'failed'" class="text-red-300">
+          {{ backtestResult.error?.message || 'Backtest fehlgeschlagen' }}
+        </p>
+        <div *ngIf="backtestResult.status === 'completed' && backtestResult.results">
+          <div class="grid gap-2 text-sm md:grid-cols-4">
+            <span>Final Capital: <b>{{ backtestResult.results['final_capital'] | number:'1.2-2' }}</b></span>
+            <span>Net Profit: <b>{{ backtestResult.results['net_profit_pct'] | number:'1.2-2' }}%</b></span>
+            <span>Trades: <b>{{ backtestResult.results['total_trades'] }}</b></span>
+            <span>Win Rate: <b>{{ backtestResult.results['win_rate'] | number:'1.2-2' }}%</b></span>
+            <span>Max Drawdown: <b>{{ backtestResult.results['maximum_drawdown'] | number:'1.2-2' }}%</b></span>
+            <span>Profit Factor: <b>{{ backtestResult.results['profit_factor'] ?? '--' }}</b></span>
+          </div>
+          <div *ngIf="backtestResult.trades?.length" class="mt-3 overflow-x-auto">
+            <table class="w-full text-left text-sm">
+              <thead class="text-slate-400">
+                <tr><th>Entry</th><th>Exit</th><th>Entry $</th><th>Exit $</th><th>P/L</th><th>P/L %</th></tr>
+              </thead>
+              <tbody>
+                <tr
+                  *ngFor="let trade of backtestResult.trades"
+                  class="cursor-pointer border-t border-slate-800 hover:bg-slate-800"
+                  (click)="selectBacktestTrade(trade)"
+                >
+                  <td>{{ trade.entry_time | date:'short' }}</td>
+                  <td>{{ trade.exit_time ? (trade.exit_time | date:'short') : 'Open' }}</td>
+                  <td>{{ trade.entry_price | number:'1.2-8' }}</td>
+                  <td>{{ trade.exit_price | number:'1.2-8' }}</td>
+                  <td>{{ trade.profit | number:'1.2-2' }}</td>
+                  <td>{{ trade.profit_pct | number:'1.2-2' }}%</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
       <!-- Chart Summary Header -->
       <div class="border-b border-slate-700 pb-4 mb-4">
         <div class="flex items-center justify-between">

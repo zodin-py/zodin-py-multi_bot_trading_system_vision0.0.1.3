@@ -33,6 +33,7 @@ from backend.analyzers.engine import AnalysisEngine
 from backend.analyzers.registry import AnalyzerRegistry
 from backend.News_card.news_service import collect_news, get_news_items
 from backend.candles.manager import load_candles, update_candle_data
+from backend.backtesting_service import backtest_manager, validate_candles
 from backend.rag import default_config
 from backend.rag.rag_service import (
     RagConfigurationError,
@@ -529,6 +530,116 @@ def api_status():
         'status': 'running',
         'timestamp': datetime.now().isoformat(),
         'analyzers_loaded': list(analysis_engine.registry._analyzers.keys()) if hasattr(analysis_engine.registry, '_analyzers') else [],
+    })
+
+
+@app.route('/api/backtest/catalog', methods=['GET'])
+def api_backtest_catalog():
+    return jsonify(backtest_manager.catalog())
+
+
+@app.route('/api/backtest/run', methods=['POST'])
+def api_backtest_run():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({
+            "success": False,
+            "error": {"code": "INVALID_REQUEST", "message": "A JSON request body is required"},
+        }), 400
+
+    symbol = str(data.get("symbol", "")).strip()
+    timeframe = str(data.get("timeframe", "")).strip()
+    strategy_id = str(data.get("strategy_id", "")).strip()
+    if not symbol or not timeframe or not strategy_id:
+        return jsonify({
+            "success": False,
+            "error": {"code": "INVALID_REQUEST", "message": "symbol, timeframe and strategy_id are required"},
+        }), 400
+    if symbol not in config.COINS:
+        return jsonify({
+            "success": False,
+            "error": {"code": "INVALID_CANDLE_DATA", "message": f"Unknown symbol: {symbol}"},
+        }), 400
+    if timeframe not in config.TIMEFRAMES:
+        return jsonify({
+            "success": False,
+            "error": {"code": "INVALID_REQUEST", "message": f"Unknown timeframe: {timeframe}"},
+        }), 400
+
+    return jsonify(backtest_manager.start(data))
+
+
+@app.route('/api/backtest/<backtest_id>', methods=['GET'])
+def api_backtest_result(backtest_id: str):
+    record = backtest_manager.get(backtest_id)
+    if record is None:
+        return jsonify({
+            "success": False,
+            "error": {"code": "BACKTEST_NOT_FOUND", "message": "Backtest not found"},
+        }), 404
+    return jsonify({"success": True, **record})
+
+
+@app.route('/api/backtest', methods=['GET'])
+def api_backtest_list():
+    return jsonify(backtest_manager.list())
+
+
+@app.route('/api/replay/<symbol>/<timeframe>', methods=['GET'])
+def api_replay_candles(symbol: str, timeframe: str):
+    if symbol not in config.COINS:
+        return jsonify({
+            "success": False,
+            "error": {"code": "INVALID_CANDLE_DATA", "message": f"Unknown symbol: {symbol}"},
+        }), 400
+    if timeframe not in config.TIMEFRAMES:
+        return jsonify({
+            "success": False,
+            "error": {"code": "INVALID_REQUEST", "message": f"Unknown timeframe: {timeframe}"},
+        }), 400
+
+    data, loaded = load_candles(symbol, timeframe)
+    if not loaded:
+        return jsonify({
+            "success": False,
+            "error": {"code": "NO_CANDLE_DATA", "message": "No candle data available"},
+            "candles": [],
+        }), 404
+
+    candles, issues = validate_candles(data.get("candles", []))
+    try:
+        start_time = int(request.args.get("start_time", candles[0]["open_time"] if candles else 0))
+        end_time = int(request.args.get("end_time", candles[-1]["close_time"] if candles else 0))
+        cursor = int(request.args.get("cursor", end_time))
+    except (TypeError, ValueError):
+        return jsonify({
+            "success": False,
+            "error": {"code": "INVALID_DATE_RANGE", "message": "Invalid replay timestamps"},
+        }), 400
+
+    visible = [
+        candle for candle in candles
+        if candle["open_time"] >= start_time
+        and candle["close_time"] <= end_time
+        and candle["close_time"] <= cursor
+    ]
+    if not visible:
+        return jsonify({
+            "success": False,
+            "error": {"code": "INVALID_DATE_RANGE", "message": "Replay range contains no candles"},
+            "candles": [],
+        }), 404
+
+    return jsonify({
+        "success": True,
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "cursor": cursor,
+        "range": {"start_time": start_time, "end_time": end_time},
+        "validation_issues": issues,
+        "candles": visible,
+        "candle_count": len(visible),
+        "has_future_candles": any(candle["close_time"] > cursor for candle in candles),
     })
 
 

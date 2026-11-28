@@ -8,6 +8,7 @@ ccxt>=4.4.0
 # Data Handling
 pandas>=2.1.0
 numpy>=1.26.0
+backtesting>=0.3.3
 
 # Persistent Cache
 duckdb>=1.0.0

@@ -307,3 +307,57 @@ export interface DojiDetails {
   body_ratio: number;
   total_range: number;
 }
+
+export interface BacktestStrategy {
+  id: string;
+  name: string;
+  description: string;
+  default_config: Record<string, string | number | boolean>;
+}
+
+export interface BacktestCatalogResponse {
+  success: boolean;
+  strategies: BacktestStrategy[];
+}
+
+export interface BacktestTrade {
+  trade_id: string;
+  entry_time: number;
+  exit_time: number | null;
+  entry_price: number;
+  exit_price: number | null;
+  size: number;
+  sl: number | null;
+  tp: number | null;
+  profit: number;
+  profit_pct: number;
+  duration_ms: number | null;
+}
+
+export interface BacktestResult {
+  backtest_id: string;
+  status: 'running' | 'completed' | 'failed';
+  created_at: string;
+  symbol?: string;
+  timeframe?: string;
+  strategy_id?: string;
+  strategy_params?: Record<string, number>;
+  initial_capital?: number;
+  commission?: number;
+  results?: Record<string, number | null>;
+  trades?: BacktestTrade[];
+  equity_curve?: Array<{ timestamp: number; equity: number }>;
+  error?: { code: string; message: string };
+}
+
+export interface ReplayResponse {
+  success: boolean;
+  symbol: string;
+  timeframe: string;
+  cursor: number;
+  range: { start_time: number; end_time: number };
+  candles: CandleData[];
+  candle_count: number;
+  has_future_candles: boolean;
+  error?: { code: string; message: string };
+}
