@@ -33,6 +33,29 @@
   font-weight: 500;
 }
 
+.divergence-tooltip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  cursor: pointer;
+  margin-left: 8px;
+  font-size: 11px;
+}
+
+.divergence-tooltip:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.divergence-tooltip:focus {
+  outline: 2px solid #3b82f6;
+  outline-offset: 2px;
+}
+
 .chart-actions button {
   min-height: 28px;
   padding: 3px 8px;

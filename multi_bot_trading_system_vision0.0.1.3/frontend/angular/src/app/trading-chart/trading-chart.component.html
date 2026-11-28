@@ -12,15 +12,46 @@
       <ng-template #waitingForData>
         <span>{{ symbol }} · {{ timeframe }} · Keine Kerzendaten verfügbar</span>
       </ng-template>
+      <ng-container *ngIf="selectedDivergence">
+        <span class="divergence-tooltip" (click)="deselectDivergence()" tabindex="0">
+          <i
+            [class]="
+              selectedDivergence.type === 'bullish'
+                ? 'fas fa-arrow-up text-green-400'
+                : 'fas fa-arrow-down text-red-400'
+            "
+          ></i>
+          {{ selectedDivergence.title }} · {{ selectedDivergence.description }}
+        </span>
+      </ng-container>
     </div>
     <div class="chart-actions">
+      <button
+        type="button"
+        title="RSI anzeigen/ausblenden"
+        [attr.aria-pressed]="rsiEnabled"
+        (click)="toggleRsi()"
+      >
+        RSI
+      </button>
+      <button
+        type="button"
+        title="Divergenzen anzeigen/ausblenden"
+        [attr.aria-pressed]="divergenceEnabled"
+        (click)="toggleDivergence()"
+        [disabled]="!rsiEnabled"
+      >
+        Div
+      </button>
       <button type="button" title="Vergrößern" aria-label="Vergrößern" (click)="zoomIn()">+</button>
       <button type="button" title="Verkleinern" aria-label="Verkleinern" (click)="zoomOut()">−</button>
       <button
         type="button"
         [attr.aria-pressed]="autoScale"
         (click)="toggleAutoScale()"
-      >Auto Scale</button>
+      >
+        Auto Scale
+      </button>
       <button type="button" (click)="resetView()">Reset View</button>
       <button type="button" class="live-button" (click)="goToLive()">Go to Live</button>
     </div>
