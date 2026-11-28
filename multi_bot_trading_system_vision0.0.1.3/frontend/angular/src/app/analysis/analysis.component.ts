@@ -8,12 +8,28 @@ import {
   AnalysisSignal,
   AnalyzerCatalog,
   AnalyzerMetadata,
+  CandleData,
   RunAnalysisResponse,
 } from '../shared/models/api.models';
 import { ApiService } from '../shared/services/api.service';
+import {
+  calculateRsi,
+  detectDivergences,
+  DEFAULT_DIVERGENCE_CONFIG,
+} from '../shared/utils/rsi-divergence';
 
 type AnalyzerCategory = keyof AnalyzerCatalog;
 type AnalyzerConfigValue = string | number | boolean;
+
+const RSI_DIVERGENCE_ANALYZER: AnalyzerMetadata = {
+  id: 'strategy.rsi_divergence',
+  name: 'RSI Divergence',
+  category: 'strategy',
+  description: 'Erkennt bullische und bärische RSI-Regular-Divergenzen im Chart.',
+  icon: 'fa-chart-line',
+  config_fields: [],
+  default_config: {},
+};
 
 @Component({
   selector: 'app-analysis',
@@ -26,8 +42,10 @@ export class AnalysisComponent implements OnInit {
 
   @Input() symbol = 'BTCUSDT';
   @Input() timeframe = '1h';
+  @Input() candles: CandleData[] = [];
   @Output() signalsChange = new EventEmitter<AnalysisSignal[]>();
   @Output() rsiSelectionChange = new EventEmitter<boolean>();
+  @Output() divergenceSelectionChange = new EventEmitter<boolean>();
 
   readonly categories: { key: AnalyzerCategory; label: string }[] = [
     { key: 'indicators', label: 'Indikatoren' },
@@ -54,7 +72,16 @@ export class AnalysisComponent implements OnInit {
 
   getAnalyzers(category: AnalyzerCategory): AnalyzerMetadata[] {
     const search = this.searchTerm.trim().toLocaleLowerCase();
-    return this.catalog[category].filter((analyzer) =>
+    const analyzers =
+      category === 'strategies'
+        ? [
+            ...this.catalog.strategies.filter(
+              (analyzer) => analyzer.id !== RSI_DIVERGENCE_ANALYZER.id,
+            ),
+            RSI_DIVERGENCE_ANALYZER,
+          ]
+        : this.catalog[category];
+    return analyzers.filter((analyzer) =>
       `${analyzer.name} ${analyzer.description}`.toLocaleLowerCase().includes(search),
     );
   }
@@ -106,6 +133,9 @@ export class AnalysisComponent implements OnInit {
       { analyzer_id: analyzer.id, mode: 'current', config: {} },
     ];
     this.emitRsiSelection();
+    this.emitDivergenceSelection();
+    if (analyzer.id === RSI_DIVERGENCE_ANALYZER.id) return;
+
     this.api.getAnalyzerMetadata(analyzer.id).subscribe({
       next: (metadata) => {
         this.catalog = {
@@ -153,6 +183,7 @@ export class AnalysisComponent implements OnInit {
     this.analysisResults = remainingResults;
     this.emitSignals();
     this.emitRsiSelection();
+    this.emitDivergenceSelection();
   }
 
   removeAll(): void {
@@ -161,6 +192,7 @@ export class AnalysisComponent implements OnInit {
     this.errors = [];
     this.emitSignals();
     this.emitRsiSelection();
+    this.emitDivergenceSelection();
   }
 
   runAnalysis(): void {
@@ -171,16 +203,35 @@ export class AnalysisComponent implements OnInit {
     this.analysisResults = {};
     this.emitSignals();
 
+    const localSelections = this.selected.filter(
+      (item) => item.analyzer_id === RSI_DIVERGENCE_ANALYZER.id,
+    );
+    const remoteSelections = this.selected.filter(
+      (item) => item.analyzer_id !== RSI_DIVERGENCE_ANALYZER.id,
+    );
+    for (const selection of localSelections) {
+      this.analysisResults[selection.analyzer_id] = this.analyzeRsiDivergence(selection);
+    }
+
+    if (remoteSelections.length === 0) {
+      this.loadingAnalysis = false;
+      this.emitSignals();
+      return;
+    }
+
     this.api
       .runAnalysis({
         symbol: this.symbol,
         timeframe: this.timeframe,
         mode: 'current',
-        selected: this.selected,
+        selected: remoteSelections,
       })
       .subscribe({
         next: (response: RunAnalysisResponse) => {
-          this.analysisResults = response.results ?? {};
+          this.analysisResults = {
+            ...this.analysisResults,
+            ...(response.results ?? {}),
+          };
           if (Array.isArray(response.errors)) {
             this.errors = response.errors.map(({ analyzer_id, error }) => `${analyzer_id}: ${error}`);
           } else if (typeof response.errors === 'string') {
@@ -202,7 +253,52 @@ export class AnalysisComponent implements OnInit {
   private findAnalyzer(analyzerId: string): AnalyzerMetadata | undefined {
     return this.categories
       .flatMap(({ key }) => this.catalog[key])
+      .concat(RSI_DIVERGENCE_ANALYZER)
       .find((analyzer) => analyzer.id === analyzerId);
+  }
+
+  private analyzeRsiDivergence(selection: AnalysisSelection): AnalysisResult {
+    const rsi = calculateRsi(
+      this.candles.map((candle) => candle.close),
+      DEFAULT_DIVERGENCE_CONFIG.rsiPeriod,
+    );
+    const divergences = detectDivergences(
+      this.candles,
+      rsi,
+      DEFAULT_DIVERGENCE_CONFIG,
+    );
+    const signals: AnalysisSignal[] = divergences.map((divergence) => {
+      const candle = this.candles[divergence.confirmedAtIndex];
+      const bullish = divergence.type === 'bullish';
+      return {
+        timestamp: candle.close_time,
+        candle_index: divergence.confirmedAtIndex,
+        type: 'rsi_divergence',
+        direction: divergence.type,
+        price: candle.close,
+        title: bullish ? 'Bullish RSI Divergence' : 'Bearish RSI Divergence',
+        description:
+          `${bullish ? 'Lower Low' : 'Higher High'} price, ` +
+          `${bullish ? 'Higher Low' : 'Lower High'} RSI · ` +
+          `${divergence.barsBetween} candles · ` +
+          `RSI ${divergence.p1.rsi.toFixed(1)} → ${divergence.p2.rsi.toFixed(1)}`,
+        details: {
+          bars_between: divergence.barsBetween,
+          first_rsi: divergence.p1.rsi,
+          second_rsi: divergence.p2.rsi,
+        },
+      };
+    });
+
+    return {
+      status: signals.length > 0 ? 'success' : 'no_signal',
+      analyzer_id: selection.analyzer_id,
+      symbol: this.symbol,
+      timeframe: this.timeframe,
+      mode: selection.mode,
+      signals,
+      series: [],
+    };
   }
 
   private categoryKey(category: AnalyzerMetadata['category']): AnalyzerCategory {
@@ -213,13 +309,21 @@ export class AnalysisComponent implements OnInit {
 
   private emitSignals(): void {
     this.signalsChange.emit(
-      Object.values(this.analysisResults).flatMap((result) => result.signals ?? []),
+      Object.values(this.analysisResults)
+        .filter((result) => result.analyzer_id !== RSI_DIVERGENCE_ANALYZER.id)
+        .flatMap((result) => result.signals ?? []),
     );
   }
 
   private emitRsiSelection(): void {
     this.rsiSelectionChange.emit(
       this.selected.some((item) => item.analyzer_id === 'indicator.rsi'),
+    );
+  }
+
+  private emitDivergenceSelection(): void {
+    this.divergenceSelectionChange.emit(
+      this.selected.some((item) => item.analyzer_id === RSI_DIVERGENCE_ANALYZER.id),
     );
   }
 }

@@ -19,16 +19,28 @@ import {
   createChart,
   createSeriesMarkers,
   type IChartApi,
-  type ISeriesMarkersPluginApi,
   type ISeriesApi,
-  type LogicalRange,
   type SeriesMarker,
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
 
-import { AnalysisSignal, CandleData, RsiPoint } from '../shared/models/api.models';
+import { AnalysisSignal, CandleData } from '../shared/models/api.models';
 import { ChartDrawingToolbarComponent } from '../chart-drawing-toolbar/chart-drawing-toolbar.component';
+import {
+  Divergence,
+  DivergenceConfig,
+  DivergenceSignal,
+  calculateRsi,
+  detectDivergences,
+  DEFAULT_DIVERGENCE_CONFIG,
+} from '../shared/utils/rsi-divergence';
+
+// Marker plugin API wrapper (lightweight-charts typing limitation)
+type MarkerPlugin = {
+  setMarkers: (markers: SeriesMarker<Time>[]) => void;
+  destroy: () => void;
+};
 
 @Component({
   selector: 'app-trading-chart',
@@ -42,8 +54,8 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
   @Input() analysisSignals: AnalysisSignal[] = [];
   @Input() symbol = '';
   @Input() timeframe = '';
-  @Input() rsiData: RsiPoint[] = [];
   @Input() rsiEnabled = false;
+  @Input() divergenceEnabled = false;
   @ViewChild('chartContainer', { static: true })
   private chartContainer!: ElementRef<HTMLDivElement>;
 
@@ -52,16 +64,7 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
   chartReady = false;
   autoScale = true;
   activeCandle: CandleData | null = null;
-
-  private chart?: IChartApi;
-  private candleSeries?: ISeriesApi<'Candlestick'>;
-  private volumeSeries?: ISeriesApi<'Histogram'>;
-  private rsiSeries?: ISeriesApi<'Line'>;
-  private markerPlugin?: ISeriesMarkersPluginApi<Time>;
-  private currentPriceLine?: ReturnType<ISeriesApi<'Candlestick'>['createPriceLine']>;
-  private renderedCandles: CandleData[] = [];
-  private renderedSymbol = '';
-  private renderedTimeframe = '';
+  selectedDivergence: DivergenceSignal | null = null;
 
   get chartApi(): IChartApi | null {
     return this.chart ?? null;
@@ -71,6 +74,36 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
     return this.candleSeries ?? null;
   }
 
+  // RSI / divergence state kept separate so they can be toggled independently of the backend source
+  private _divergences: Divergence[] = [];
+
+  get divergences(): Divergence[] {
+    return this._divergences;
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private chart?: IChartApi;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private markerPlugin?: any;
+  private divergenceMarkerPlugin?: any;
+  private candleSeries?: ISeriesApi<'Candlestick'>;
+  private volumeSeries?: ISeriesApi<'Histogram'>;
+  private rsiSeries?: ISeriesApi<'Line'>;
+  private currentPriceLine?: ReturnType<ISeriesApi<'Candlestick'>['createPriceLine']>;
+  private renderedCandles: CandleData[] = [];
+  private renderedSymbol = '';
+  private renderedTimeframe = '';
+  private divergenceLines: Array<{
+    id: string;
+    rsiLine: ISeriesApi<'Line'>;
+    priceLine: ISeriesApi<'Line'>;
+  }> = [];
+  private rsiThreshold70Line?: ReturnType<ISeriesApi<'Line'>['createPriceLine']>;
+  private rsiThreshold30Line?: ReturnType<ISeriesApi<'Line'>['createPriceLine']>;
+  private rsiThreshold50Line?: ReturnType<ISeriesApi<'Line'>['createPriceLine']>;
+  private rsiThreshold40Line?: ReturnType<ISeriesApi<'Line'>['createPriceLine']>;
+  private rsiThreshold60Line?: ReturnType<ISeriesApi<'Line'>['createPriceLine']>;
+
   ngAfterViewInit(): void {
     this.updateData();
     this.updateMarkers();
@@ -79,11 +112,12 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
   ngOnChanges(_changes: SimpleChanges): void {
     this.updateData();
     this.updateMarkers();
-    this.syncRsiPane();
+    this.syncPanes();
     this.updateRsiData();
   }
 
   ngOnDestroy(): void {
+    this.cleanupChart();
     this.chart?.remove();
     this.chart = undefined;
   }
@@ -111,6 +145,37 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
     this.chart?.priceScale('right').applyOptions({ autoScale: this.autoScale });
   }
 
+  toggleRsi(): void {
+    this.rsiEnabled = !this.rsiEnabled;
+    this.syncPanes();
+  }
+
+  toggleDivergence(): void {
+    this.divergenceEnabled = !this.divergenceEnabled;
+    if (!this.divergenceEnabled) {
+      this.clearDivergenceOverlay();
+      return;
+    }
+    this.rebuildDivergenceOverlay();
+  }
+
+  selectDivergence(signal: DivergenceSignal): void {
+    if (
+      this.selectedDivergence?.timestamp === signal.timestamp &&
+      this.selectedDivergence?.type === signal.type
+    ) {
+      this.selectedDivergence = null;
+    } else {
+      this.selectedDivergence = signal;
+    }
+    this.changeDetector.markForCheck();
+  }
+
+  deselectDivergence(): void {
+    this.selectedDivergence = null;
+    this.changeDetector.markForCheck();
+  }
+
   handleDoubleClick(event: MouseEvent): void {
     const bounds = this.chartContainer.nativeElement.getBoundingClientRect();
     if (event.clientX >= bounds.right - 76) {
@@ -121,6 +186,20 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
 
     this.resetView();
   }
+
+  /** Public helper used by tests for pure RSI computation (UI-free). */
+  getTestRsi(): (number | null)[] {
+    return this.calculateFrontendRsi(DEFAULT_DIVERGENCE_CONFIG.rsiPeriod);
+  }
+
+  /** Public helper used by tests to surface built divergences. */
+  getTestDivergences(): Divergence[] {
+    return this.divergences;
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Chart creation
+  // ──────────────────────────────────────────────────────────────────────────
 
   private createChart(): void {
     this.chart = createChart(this.chartContainer.nativeElement, {
@@ -185,27 +264,244 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
       lastValueVisible: false,
       priceLineVisible: false,
     });
-    this.markerPlugin = createSeriesMarkers(this.candleSeries, []);
-    this.chart.priceScale('volume').applyOptions({
+    this.markerPlugin = createSeriesMarkers(this.candleSeries!, []);
+    this.divergenceMarkerPlugin = createSeriesMarkers(this.candleSeries!, []);
+    this.chart.priceScale('volume')!.applyOptions({
       scaleMargins: { top: 0.82, bottom: 0 },
       visible: false,
     });
 
-    this.syncRsiPane();
+    this.syncPanes();
 
     this.chart.subscribeCrosshairMove((param) => {
       const candle = this.candleSeries ? param.seriesData.get(this.candleSeries) : undefined;
-      if (candle && 'open' in candle && 'high' in candle && 'low' in candle && 'close' in candle) {
+      if (
+        candle &&
+        'open' in candle &&
+        'high' in candle &&
+        'low' in candle &&
+        'close' in candle
+      ) {
         this.activeCandle =
           this.candles.find((item) => Math.floor(item.open_time / 1000) === Number(candle.time)) ??
           null;
+
+        // Check if crosshair is near a divergence marker
+        if (this.divergenceEnabled && this.divergences.length > 0) {
+          const crosshairTime = Number(candle.time);
+          const matchingDiv = this.findDivergenceAtTime(crosshairTime);
+          if (matchingDiv) {
+            this.selectedDivergence = this.buildDivergenceSignal(matchingDiv);
+          } else {
+            this.selectedDivergence = null;
+          }
+        }
       } else if (!param.time) {
         this.activeCandle = this.candles[this.candles.length - 1] ?? null;
+        this.selectedDivergence = null;
       }
       this.changeDetector.markForCheck();
     });
     this.chartReady = true;
   }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // RSI pane & thresholds
+  // ──────────────────────────────────────────────────────────────────────────
+
+  private syncPanes(): void {
+    if (!this.chart) return;
+
+    if (!this.rsiEnabled) {
+      if (this.rsiSeries) {
+        this.chart.removeSeries(this.rsiSeries);
+        this.rsiSeries = undefined;
+      }
+      this.removeThresholdLines();
+      if (this.chart.panes().length > 1) this.chart.removePane(1);
+      this.chart.panes()[0]?.setStretchFactor(1);
+      this.clearDivergenceOverlay();
+      return;
+    }
+
+    if (this.rsiSeries) return;
+
+    const panes = this.chart.panes();
+    panes[0]?.setStretchFactor(3);
+    const rsiPane = this.chart.addPane(true);
+    rsiPane.setStretchFactor(1);
+    this.rsiSeries = this.chart.addSeries(LineSeries, {
+      color: '#a855f7',
+      lineWidth: 2,
+      priceLineVisible: true,
+      lastValueVisible: true,
+      title: 'RSI 14',
+      autoscaleInfoProvider: () => ({
+        priceRange: { minValue: 0, maxValue: 100 },
+      }),
+    }, 1);
+    this.chart.priceScale('right', 1).applyOptions({
+      autoScale: false,
+      scaleMargins: { top: 0.08, bottom: 0.08 },
+    });
+
+    // Helper lines at 30 / 70 (decent, dashed) and strategy thresholds at 40 / 60
+    this.rsiThreshold70Line = this.rsiSeries.createPriceLine({
+      price: 70, color: '#ef4444', lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: '',
+    });
+    this.rsiThreshold30Line = this.rsiSeries.createPriceLine({
+      price: 30, color: '#22c55e', lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: '',
+    });
+    this.rsiThreshold50Line = this.rsiSeries.createPriceLine({
+      price: 50, color: '#94a3b8', lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: '',
+    });
+    this.rsiThreshold40Line = this.rsiSeries.createPriceLine({
+      price: 40, color: '#22c55e', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '40',
+    });
+    this.rsiThreshold60Line = this.rsiSeries.createPriceLine({
+      price: 60, color: '#ef4444', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '60',
+    });
+    this.updateRsiData();
+  }
+
+  private removeThresholdLines(): void {
+    if (!this.rsiSeries) return;
+    if (this.rsiThreshold70Line) this.rsiSeries.removePriceLine(this.rsiThreshold70Line);
+    if (this.rsiThreshold30Line) this.rsiSeries.removePriceLine(this.rsiThreshold30Line);
+    if (this.rsiThreshold50Line) this.rsiSeries.removePriceLine(this.rsiThreshold50Line);
+    if (this.rsiThreshold40Line) this.rsiSeries.removePriceLine(this.rsiThreshold40Line);
+    if (this.rsiThreshold60Line) this.rsiSeries.removePriceLine(this.rsiThreshold60Line);
+    this.rsiThreshold70Line = undefined;
+    this.rsiThreshold30Line = undefined;
+    this.rsiThreshold50Line = undefined;
+    this.rsiThreshold40Line = undefined;
+    this.rsiThreshold60Line = undefined;
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // RSI data (Spec 3 — frontend Wilder-RSI from candles, not backend series)
+  // ──────────────────────────────────────────────────────────────────────────
+
+  private updateRsiData(): void {
+    if (!this.rsiEnabled || !this.rsiSeries) {
+      this.rsiSeries?.setData([]);
+      return;
+    }
+    const points = new Map<number, number>();
+    const rsiValues = this.calculateFrontendRsi(DEFAULT_DIVERGENCE_CONFIG.rsiPeriod);
+    for (let i = 0; i < rsiValues.length; i++) {
+      const val = rsiValues[i];
+      if (val === null || !Number.isFinite(val) || this.candles[i].open_time <= 0) continue;
+      const timestamp = Math.floor(this.candles[i].open_time / 1000) as UTCTimestamp;
+      points.set(timestamp, Math.max(0, Math.min(100, val)));
+    }
+    this.rsiSeries.setData(
+      Array.from(points.entries())
+        .sort(([left], [right]) => left - right)
+        .map(([timestamp, value]) => ({ time: timestamp as UTCTimestamp, value })),
+    );
+    this.buildDivergences(DEFAULT_DIVERGENCE_CONFIG);
+  }
+
+  private calculateFrontendRsi(period: number): (number | null)[] {
+    if (this.candles.length < 2) return [];
+    const closes = this.candles.map((c) => c.close);
+    return calculateRsi(closes, period);
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Divergence detection & overlay (Spec 4 + 5)
+  // ──────────────────────────────────────────────────────────────────────────
+
+  private buildDivergences(config: DivergenceConfig): void {
+    if (this.candles.length === 0) {
+      this._divergences = [];
+      this.clearDivergenceOverlay();
+      return;
+    }
+    const rsi = this.calculateFrontendRsi(config.rsiPeriod);
+    this._divergences = detectDivergences(this.candles, rsi, config);
+    if (this.divergenceEnabled) {
+      this.rebuildDivergenceOverlay();
+    } else {
+      this.clearDivergenceOverlay();
+    }
+  }
+
+  private clearDivergenceOverlay(): void {
+    for (const dl of this.divergenceLines) {
+      dl.rsiLine.setData([]);
+      dl.priceLine.setData([]);
+      this.chart?.removeSeries(dl.rsiLine);
+      this.chart?.removeSeries(dl.priceLine);
+    }
+    this.divergenceLines = [];
+    if (this.divergenceMarkerPlugin) this.divergenceMarkerPlugin.setMarkers([]);
+    this.selectedDivergence = null;
+  }
+
+  private rebuildDivergenceOverlay(): void {
+    if (!this.rsiSeries || !this.divergenceMarkerPlugin) return;
+    this.clearDivergenceOverlay();
+
+    const markers: SeriesMarker<Time>[] = [];
+    for (const div of this.divergences) {
+      const bull = div.type === 'bullish';
+      const rsiLineColor = bull ? '#22c55e' : '#ef4444';
+      const priceLineColor = bull ? 'rgba(34,197,94,0.55)' : 'rgba(239,68,68,0.55)';
+      const rsiLine = this.chart!.addSeries(LineSeries, {
+        color: rsiLineColor,
+        lineWidth: 1,
+        lineStyle: 1,
+        crosshairMarkerRadius: 0,
+        lastValueVisible: false,
+        priceLineVisible: false,
+      }, 1);
+      const priceLine = this.chart!.addSeries(LineSeries, {
+        color: priceLineColor,
+        lineWidth: 1,
+        lineStyle: 1,
+        crosshairMarkerRadius: 0,
+        lastValueVisible: false,
+        priceLineVisible: false,
+      });
+      rsiLine.setData([
+        {
+          time: Math.floor(this.candles[div.p1.index].open_time / 1000) as UTCTimestamp,
+          value: div.p1.rsi,
+        },
+        {
+          time: Math.floor(this.candles[div.p2.index].open_time / 1000) as UTCTimestamp,
+          value: div.p2.rsi,
+        },
+      ]);
+      const p1Time = Math.floor(this.candles[div.p1.index].open_time / 1000) as UTCTimestamp;
+      const p2Time = Math.floor(this.candles[div.p2.index].open_time / 1000) as UTCTimestamp;
+      priceLine.setData([
+        { time: p1Time, value: div.p1.price },
+        { time: p2Time, value: div.p2.price },
+      ]);
+      this.divergenceLines.push({ id: `${div.type}-${div.p1.index}`, rsiLine, priceLine });
+
+      const confirmedCandleIdx = Math.min(div.confirmedAtIndex, this.candles.length - 1);
+      const candle = this.candles[confirmedCandleIdx];
+      if (!candle) continue;
+      const direction: 'aboveBar' | 'belowBar' = bull ? 'belowBar' : 'aboveBar';
+      const text = bull ? 'Bull Div' : 'Bear Div';
+      markers.push({
+        time: Math.floor(candle.open_time / 1000) as UTCTimestamp,
+        position: direction,
+        color: bull ? '#22c55e' : '#ef4444',
+        shape: bull ? 'arrowUp' : 'arrowDown',
+        text,
+      });
+    }
+    this.divergenceMarkerPlugin.setMarkers(markers);
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Candle / volume updates
+  // ──────────────────────────────────────────────────────────────────────────
 
   private updateData(): void {
     if (!this.chart && this.candles.length > 0) this.createChart();
@@ -242,6 +538,7 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
       this.renderedCandles = [...this.renderedCandles, ...newCandles];
       this.updatePriceLine();
       if (visibleRange) this.restoreVisibleRange(visibleRange, wasFollowingLive, 0);
+      this.updateRsiData();
     }
     this.activeCandle = this.candles[this.candles.length - 1] ?? null;
   }
@@ -250,125 +547,15 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
     this.renderedCandles = this.candles.slice(-1000);
     this.renderedSymbol = this.symbol;
     this.renderedTimeframe = this.timeframe;
-    this.candleSeries?.setData(this.renderedCandles.map((candle) => this.toCandlePoint(candle)));
-    this.volumeSeries?.setData(this.renderedCandles.map((candle) => this.toVolumePoint(candle)));
+    this.candleSeries?.setData(
+      this.renderedCandles.map((candle) => this.toCandlePoint(candle)),
+    );
+    this.volumeSeries?.setData(
+      this.renderedCandles.map((candle) => this.toVolumePoint(candle)),
+    );
     this.activeCandle = this.renderedCandles[this.renderedCandles.length - 1] ?? null;
     this.updatePriceLine();
     this.updateRsiData();
-  }
-
-  private syncRsiPane(): void {
-    if (!this.chart) return;
-
-    if (!this.rsiEnabled) {
-      if (this.rsiSeries) {
-        this.chart.removeSeries(this.rsiSeries);
-        this.rsiSeries = undefined;
-      }
-      if (this.chart.panes().length > 1) this.chart.removePane(1);
-      this.chart.panes()[0]?.setStretchFactor(1);
-      return;
-    }
-
-    if (this.rsiSeries) return;
-
-    const panes = this.chart.panes();
-    panes[0]?.setStretchFactor(3);
-    const rsiPane = this.chart.addPane(true);
-    rsiPane.setStretchFactor(1);
-    this.rsiSeries = this.chart.addSeries(LineSeries, {
-      color: '#a855f7',
-      lineWidth: 2,
-      priceLineVisible: true,
-      lastValueVisible: true,
-      title: 'RSI 14',
-      autoscaleInfoProvider: () => ({
-        priceRange: { minValue: 0, maxValue: 100 },
-      }),
-    }, 1);
-    this.chart.priceScale('right', 1).applyOptions({
-      autoScale: false,
-      scaleMargins: { top: 0.08, bottom: 0.08 },
-    });
-
-    for (const [price, title, color] of [
-      [70, '70', '#ef4444'],
-      [50, '50', '#94a3b8'],
-      [30, '30', '#22c55e'],
-    ] as const) {
-      this.rsiSeries.createPriceLine({
-        price,
-        color,
-        lineWidth: 1,
-        lineStyle: 2,
-        axisLabelVisible: true,
-        title,
-      });
-    }
-    this.updateRsiData();
-  }
-
-  private updateRsiData(): void {
-    if (!this.rsiEnabled || !this.rsiSeries) {
-      this.rsiSeries?.setData([]);
-      return;
-    }
-    const points = new Map<number, number>();
-    const rsiPoints = this.rsiData.length > 0
-      ? this.rsiData
-      : this.calculateRsiFallback();
-    for (const point of rsiPoints) {
-      if (!Number.isFinite(point.value) || point.timestamp <= 0) continue;
-      const timestamp = Math.floor(point.timestamp / 1000) as UTCTimestamp;
-      points.set(timestamp, Math.max(0, Math.min(100, point.value)));
-    }
-    this.rsiSeries.setData(
-      Array.from(points.entries())
-        .sort(([left], [right]) => left - right)
-        .map(([timestamp, value]) => ({ time: timestamp as UTCTimestamp, value })),
-    );
-  }
-
-  private calculateRsiFallback(): RsiPoint[] {
-    if (this.candles.length < 15) return [];
-
-    const period = 14;
-    const gains: number[] = [];
-    const losses: number[] = [];
-
-    for (let i = 1; i < this.candles.length; i++) {
-      const change = this.candles[i].close - this.candles[i - 1].close;
-      gains.push(Math.max(change, 0));
-      losses.push(Math.max(-change, 0));
-    }
-
-    let averageGain = gains.slice(0, period).reduce((sum, value) => sum + value, 0) / period;
-    let averageLoss = losses.slice(0, period).reduce((sum, value) => sum + value, 0) / period;
-    const points: RsiPoint[] = [];
-
-    const addPoint = (index: number): void => {
-      let value = 50;
-      if (averageLoss === 0) {
-        value = averageGain > 0 ? 100 : 50;
-      } else if (averageGain === 0) {
-        value = 0;
-      } else {
-        const rs = averageGain / averageLoss;
-        value = 100 - (100 / (1 + rs));
-      }
-      points.push({
-        timestamp: this.candles[index].open_time,
-        value,
-      });
-    };
-
-    addPoint(period);
-    for (let i = period + 1; i < this.candles.length; i++) {
-      averageGain = ((averageGain * (period - 1)) + gains[i - 1]) / period;
-      averageLoss = ((averageLoss * (period - 1)) + losses[i - 1]) / period;
-      addPoint(i);
-    }
-    return points;
   }
 
   private updatePriceLine(): void {
@@ -396,17 +583,26 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
       if (!candle) continue;
 
       const bullish = signal.direction === 'bullish';
+      const bearish = signal.direction === 'bearish';
       markers.push({
         time: Math.floor(candle.open_time / 1000) as UTCTimestamp,
-        position: bullish ? 'belowBar' : 'aboveBar',
-        color: bullish ? '#22c55e' : signal.direction === 'bearish' ? '#ef4444' : '#a78bfa',
-        shape: bullish ? 'arrowUp' : signal.direction === 'bearish' ? 'arrowDown' : 'circle',
+        position: bullish ? 'belowBar' : bearish ? 'aboveBar' : undefined as unknown as 'aboveBar',
+        color: bullish
+          ? '#22c55e'
+          : bearish
+            ? '#ef4444'
+            : '#a78bfa',
+        shape: bullish ? 'arrowUp' : bearish ? 'arrowDown' : 'circle',
         text: signal.title,
       });
     }
 
     this.markerPlugin.setMarkers(markers);
   }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Helpers
+  // ──────────────────────────────────────────────────────────────────────────
 
   private changeBarSpacing(factor: number): void {
     const timeScale = this.chart?.timeScale();
@@ -415,11 +611,15 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
     timeScale.applyOptions({ barSpacing: Math.max(2, Math.min(40, currentSpacing * factor)) });
   }
 
-  private isAtLiveEdge(range: LogicalRange | null): boolean {
+  private isAtLiveEdge(range: { to: number } | null): boolean {
     return range !== null && range.to >= this.renderedCandles.length - 2;
   }
 
-  private restoreVisibleRange(range: LogicalRange, wasFollowingLive: boolean, offset: number): void {
+  private restoreVisibleRange(
+    range: { to: number; from: number },
+    wasFollowingLive: boolean,
+    offset: number,
+  ): void {
     if (wasFollowingLive) {
       this.chart?.timeScale().scrollToRealTime();
       return;
@@ -444,7 +644,45 @@ export class TradingChartComponent implements AfterViewInit, OnChanges, OnDestro
     return {
       time: Math.floor(candle.open_time / 1000) as UTCTimestamp,
       value: candle.volume,
-      color: candle.close >= candle.open ? 'rgba(34, 197, 94, 0.35)' : 'rgba(239, 68, 68, 0.35)',
+      color: candle.close >= candle.open
+        ? 'rgba(34, 197, 94, 0.35)'
+        : 'rgba(239, 68, 68, 0.35)',
     };
+  }
+
+  private findDivergenceAtTime(crosshairTime: number): Divergence | null {
+    return (
+      this.divergences.find((div) => {
+        const candle = this.candles[div.confirmedAtIndex];
+        return candle && Math.floor(candle.open_time / 1000) === crosshairTime;
+      }) ?? null
+    );
+  }
+
+  private buildDivergenceSignal(div: Divergence): DivergenceSignal {
+    const bull = div.type === 'bullish';
+    const confirmedIdx = Math.min(div.confirmedAtIndex, this.candles.length - 1);
+    const candle = this.candles[confirmedIdx];
+    return {
+      type: div.type,
+      timestamp: candle.open_time,
+      candle_index: confirmedIdx,
+      price: candle.close,
+      title: bull ? 'Bullish Regular Divergence' : 'Bearish Regular Divergence',
+      description: `${div.type === 'bullish' ? 'Lower Low' : 'Higher High'} price, ${bull ? 'Higher Low' : 'Lower High'} RSI · ${div.barsBetween} bars · RSI: ${div.p1.rsi.toFixed(1)} → ${div.p2.rsi.toFixed(1)}`,
+    };
+  }
+
+  private cleanupChart(): void {
+    if (!this.chart) return;
+    this.clearDivergenceOverlay();
+    if (this.rsiSeries) {
+      this.chart.removeSeries(this.rsiSeries);
+      this.rsiSeries = undefined;
+    }
+    this.markerPlugin?.destroy();
+    this.divergenceMarkerPlugin?.destroy();
+    this.markerPlugin = undefined;
+    this.divergenceMarkerPlugin = undefined;
   }
 }

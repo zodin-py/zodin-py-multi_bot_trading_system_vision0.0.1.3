@@ -234,16 +234,18 @@
           [symbol]="chartData.symbol"
           [timeframe]="chartData.timeframe"
           [analysisSignals]="analysisSignals"
-          [rsiData]="rsiData"
           [rsiEnabled]="rsiEnabled"
+          [divergenceEnabled]="divergenceEnabled"
         ></app-trading-chart>
 
         <app-analysis
           class="block border-t border-slate-700"
           [symbol]="chartData.symbol"
           [timeframe]="chartData.timeframe"
+          [candles]="chartData.candles"
           (signalsChange)="onAnalysisSignalsChange($event)"
           (rsiSelectionChange)="onRsiSelectionChange($event)"
+          (divergenceSelectionChange)="onDivergenceSelectionChange($event)"
         ></app-analysis>
 
         <!-- Chart Footer / Info -->

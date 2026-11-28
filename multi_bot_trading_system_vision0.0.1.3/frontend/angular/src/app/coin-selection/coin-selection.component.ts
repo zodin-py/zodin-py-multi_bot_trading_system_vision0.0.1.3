@@ -8,15 +8,13 @@ import { AnalysisComponent } from '../analysis/analysis.component';
 import {
   AnalysisSignal,
   AvailableCoin,
-  CandleChartData,
-  CoinSelectionResponse,
-  IndicatorsResponse,
-  RsiPoint,
-  BacktestStrategy,
   BacktestResult,
-  ReplayResponse,
+  BacktestStrategy,
   BacktestTrade,
   CandleData,
+  CandleChartData,
+  CoinSelectionResponse,
+  ReplayResponse,
 } from '../shared/models/api.models';
 
 @Component({
@@ -37,8 +35,8 @@ export class CoinSelectionComponent implements OnInit, OnDestroy {
   error: string | null = null;
   candlesLoaded = 0;
   newCandles = 0;
-  rsiData: RsiPoint[] = [];
   rsiEnabled = false;
+  divergenceEnabled = false;
   private refreshTimer?: ReturnType<typeof setTimeout>;
   replayEnabled = false;
   replayPlaying = false;
@@ -126,10 +124,10 @@ export class CoinSelectionComponent implements OnInit, OnDestroy {
     this.chartData = null;
     this.allCandles = [];
     this.analysisSignals = [];
-    this.rsiData = [];
+    this.rsiEnabled = false;
+    this.divergenceEnabled = false;
     this.candlesLoaded = 0;
     this.newCandles = 0;
-    this.rsiData = [];
 
     this.refreshCandleData();
   }
@@ -140,6 +138,11 @@ export class CoinSelectionComponent implements OnInit, OnDestroy {
 
   onTimeframeChange(timeframe: string): void {
     this.loadCoinData(this.selectedCoin, timeframe);
+  }
+
+  onDivergenceSelectionChange(enabled: boolean): void {
+    this.divergenceEnabled = enabled;
+    if (enabled) this.rsiEnabled = true;
   }
 
   refreshCandleData(): void {
@@ -193,7 +196,6 @@ export class CoinSelectionComponent implements OnInit, OnDestroy {
           this.chartData = response;
           this.allCandles = response.candles;
           this.candlesLoaded = response.candle_count || response.candles.length;
-          if (this.rsiEnabled) this.fetchRsiData();
           this.loading = false;
           this.scheduleLiveRefresh();
         },
@@ -231,36 +233,12 @@ export class CoinSelectionComponent implements OnInit, OnDestroy {
     }
   }
 
-  private fetchRsiData(): void {
-    if (!this.rsiEnabled) return;
-    const symbol = this.selectedCoin.replace(/USDT$/, '');
-    this.apiService.getIndicators(symbol, this.selectedTimeframe).subscribe({
-      next: (response: IndicatorsResponse) => {
-        if (
-          response.symbol.replace('/', '') === this.selectedCoin.replace('/', '') &&
-          response.timeframe === this.selectedTimeframe
-        ) {
-          this.rsiData = response.rsi_data ?? [];
-        }
-      },
-      error: (err: unknown) => {
-        console.error('Failed to load RSI history', err);
-        this.rsiData = [];
-      },
-    });
-  }
-
   onAnalysisSignalsChange(signals: AnalysisSignal[]): void {
     this.analysisSignals = signals;
   }
 
   onRsiSelectionChange(enabled: boolean): void {
     this.rsiEnabled = enabled;
-    if (!enabled) {
-      this.rsiData = [];
-      return;
-    }
-    this.fetchRsiData();
   }
 
   openManualPosition(side: 'long' | 'short'): void {
