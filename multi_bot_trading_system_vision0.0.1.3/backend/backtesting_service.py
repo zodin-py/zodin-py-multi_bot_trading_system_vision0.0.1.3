@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
+import inspect
 import json
+import pkgutil
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -16,6 +19,7 @@ from backtesting.lib import FractionalBacktest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BACKTEST_DIR = PROJECT_ROOT / "data" / "backtests"
+STRATEGIES_DIR = PROJECT_ROOT / "backend" / "analyzers" / "strategies"
 BACKTEST_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -67,51 +71,49 @@ def validate_candles(candles: Iterable[Dict[str, Any]]) -> tuple[List[Dict[str, 
     return validated, issues
 
 
-class RsiBacktestStrategy(Strategy):
-    """Adapter for the existing Wilder RSI implementation."""
+def _discover_backtest_strategies() -> Dict[str, Dict[str, Any]]:
+    """Load concrete backtesting.Strategy subclasses from the strategies package.
 
-    length = 14
-    overbought = 70
-    oversold = 30
-    stop_loss_pct = 2.0
-    take_profit_pct = 4.0
-    progress = False
-    finalize_trades = False
+    Strategy modules can optionally define ``backtest_id``, ``backtest_name``,
+    ``backtest_description``, and ``backtest_default_config`` on the class.
+    Each default-config key must also be a class-level strategy parameter.
+    """
+    strategies: Dict[str, Dict[str, Any]] = {}
+    package = "backend.analyzers.strategies"
 
-    def init(self) -> None:
-        close = pd.Series(self.data.Close)
-        gain = close.diff().clip(lower=0)
-        loss = -close.diff().clip(upper=0)
-        avg_gain = gain.rolling(self.length, min_periods=self.length).mean()
-        avg_loss = loss.rolling(self.length, min_periods=self.length).mean()
-        rs = avg_gain / avg_loss.replace(0, float("nan"))
-        rsi = 100 - (100 / (1 + rs))
-        rsi = rsi.fillna(50)
-        self.rsi = self.I(lambda: rsi.values, name=f"RSI({self.length})")
+    for module_info in pkgutil.iter_modules([str(STRATEGIES_DIR)]):
+        module = importlib.import_module(f"{package}.{module_info.name}")
+        for _, candidate in inspect.getmembers(module, inspect.isclass):
+            if (
+                candidate is Strategy
+                or not issubclass(candidate, Strategy)
+                or candidate.__module__ != module.__name__
+                or inspect.isabstract(candidate)
+            ):
+                continue
 
-    def next(self) -> None:
-        index = len(self.data) - 1
-        if index < self.length:
-            return
+            strategy_id = str(
+                getattr(candidate, "backtest_id", f"strategy.{candidate.__name__.lower()}")
+            ).strip()
+            if not strategy_id:
+                raise ValueError("INVALID_STRATEGY_ID")
+            default_config = getattr(candidate, "backtest_default_config", {})
+            if not isinstance(default_config, dict) or any(
+                not isinstance(key, str) or not key.isidentifier() or key.startswith("_")
+                for key in default_config
+            ) or any(not hasattr(candidate, key) for key in default_config):
+                raise ValueError(f"INVALID_STRATEGY_CONFIG: {strategy_id}")
+            if strategy_id in strategies:
+                raise ValueError(f"DUPLICATE_STRATEGY_ID: {strategy_id}")
 
-        rsi = float(self.rsi[index])
-        price = float(self.data.Close[-1])
-        stop_distance = price * (self.stop_loss_pct / 100)
-        take_distance = price * (self.take_profit_pct / 100)
+            strategies[strategy_id] = {
+                "class": candidate,
+                "name": str(getattr(candidate, "backtest_name", candidate.__name__)),
+                "description": str(getattr(candidate, "backtest_description", "")),
+                "default_config": dict(default_config),
+            }
 
-        if not self.position:
-            if rsi <= self.oversold:
-                self.buy(
-                    size=0.01,
-                    sl=price - stop_distance,
-                    tp=price + take_distance,
-                )
-            elif rsi >= self.overbought:
-                self.sell(
-                    size=0.01,
-                    sl=price + stop_distance,
-                    tp=price - take_distance,
-                )
+    return strategies
 
 
 class BacktestManager:
@@ -120,20 +122,18 @@ class BacktestManager:
         self._lock = threading.Lock()
 
     def catalog(self) -> Dict[str, Any]:
+        strategies = [
+            {
+                "id": strategy_id,
+                "name": strategy["name"],
+                "description": strategy["description"],
+                "default_config": strategy["default_config"],
+            }
+            for strategy_id, strategy in sorted(_discover_backtest_strategies().items())
+        ]
         return {
             "success": True,
-            "strategies": [{
-                "id": "strategy.rsi",
-                "name": "RSI",
-                "description": "Adapter for the existing Wilder RSI analyzer",
-                "default_config": {
-                    "length": 14,
-                    "overbought": 70,
-                    "oversold": 30,
-                    "stop_loss_pct": 2.0,
-                    "take_profit_pct": 4.0,
-                },
-            }],
+            "strategies": strategies,
         }
 
     def start(self, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -196,7 +196,9 @@ class BacktestManager:
             symbol = str(request["symbol"])
             timeframe = str(request["timeframe"])
             strategy_id = str(request["strategy_id"])
-            if strategy_id != "strategy.rsi":
+            discovered_strategies = _discover_backtest_strategies()
+            discovered = discovered_strategies.get(strategy_id)
+            if discovered is None:
                 raise ValueError("UNKNOWN_STRATEGY")
 
             candle_data, loaded = load_candles(symbol, timeframe)
@@ -224,23 +226,33 @@ class BacktestManager:
                 "volume": "Volume",
             })
 
-            config = dict(request.get("strategy_params") or {})
-            length = int(config.get("length", 14))
-            overbought = float(config.get("overbought", 70))
-            oversold = float(config.get("oversold", 30))
-            stop_loss_pct = float(config.get("stop_loss_pct", 2.0))
-            take_profit_pct = float(config.get("take_profit_pct", 4.0))
-            if length < 1 or not 0 <= oversold < overbought <= 100:
+            config = request.get("strategy_params")
+            if config is None:
+                config = {}
+            if not isinstance(config, dict):
                 raise ValueError("INVALID_STRATEGY_CONFIG")
-            if stop_loss_pct <= 0 or take_profit_pct <= 0:
+            default_config = discovered["default_config"]
+            if set(config) - set(default_config):
                 raise ValueError("INVALID_STRATEGY_CONFIG")
-
-            strategy = RsiBacktestStrategy
-            strategy.length = length
-            strategy.overbought = overbought
-            strategy.oversold = oversold
-            strategy.stop_loss_pct = stop_loss_pct
-            strategy.take_profit_pct = take_profit_pct
+            effective_config = {**default_config, **config}
+            if strategy_id == "strategy.rsi":
+                length = int(effective_config["length"])
+                overbought = float(effective_config["overbought"])
+                oversold = float(effective_config["oversold"])
+                stop_loss_pct = float(effective_config["stop_loss_pct"])
+                take_profit_pct = float(effective_config["take_profit_pct"])
+                if length < 1 or not 0 <= oversold < overbought <= 100:
+                    raise ValueError("INVALID_STRATEGY_CONFIG")
+                if stop_loss_pct <= 0 or take_profit_pct <= 0:
+                    raise ValueError("INVALID_STRATEGY_CONFIG")
+                effective_config = {
+                    "length": length,
+                    "overbought": overbought,
+                    "oversold": oversold,
+                    "stop_loss_pct": stop_loss_pct,
+                    "take_profit_pct": take_profit_pct,
+                }
+            strategy = discovered["class"]
 
             initial_capital = float(request.get("initial_capital", 10000))
             commission = float(request.get("commission", 0.001))
@@ -253,7 +265,7 @@ class BacktestManager:
                 cash=initial_capital,
                 commission=commission,
                 exclusive_orders=True,
-            ).run(progress=False)
+            ).run(**effective_config)
 
             trades = []
             for trade_id, trade in result._trades.iterrows():
@@ -287,13 +299,7 @@ class BacktestManager:
                 "symbol": symbol,
                 "timeframe": timeframe,
                 "strategy_id": strategy_id,
-                "strategy_params": {
-                    "length": length,
-                    "overbought": overbought,
-                    "oversold": oversold,
-                    "stop_loss_pct": stop_loss_pct,
-                    "take_profit_pct": take_profit_pct,
-                },
+                "strategy_params": effective_config,
                 "start_time": start_time,
                 "end_time": end_time,
                 "initial_capital": initial_capital,
