@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import sqlite3
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -104,25 +106,49 @@ class HourlyTradingManager:
 
     def load_selected_coins(self) -> list[str]:
         trade_coins = getattr(config.config, "TRADE_COINS", ["BTCUSDC", "ETHUSDC", "SOLUSDC"])
-        if trade_coins:
-            return [str(symbol).strip().upper() for symbol in trade_coins if str(symbol).strip()]
+        return list(dict.fromkeys(
+            str(symbol).strip().upper()
+            for symbol in trade_coins
+            if str(symbol).strip()
+        ))
 
-        path = self.project_root / "backend" / "News_card" / "today-coins.json"
-        if not path.exists():
-            return []
+    @staticmethod
+    def _expected_candle_close_time(now_ms: int, timeframe: str) -> int:
+        interval_ms = {"1h": 3_600_000, "4h": 14_400_000}[timeframe]
+        return (now_ms // interval_ms) * interval_ms - 1
+
+    @staticmethod
+    def _candles_are_valid(candles: list[dict[str, Any]], timeframe: str) -> bool:
+        if not candles:
+            return False
+        for candle in candles:
+            if not isinstance(candle, dict):
+                return False
+            try:
+                close_time = int(candle["close_time"])
+                close = float(candle["close"])
+                high = float(candle["high"]) if timeframe == "1h" else close
+                low = float(candle["low"]) if timeframe == "1h" else close
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return False
+            if close_time <= 0 or not math.isfinite(close) or close <= 0:
+                return False
+            if not math.isfinite(high) or not math.isfinite(low) or high < low or low <= 0:
+                return False
+        return True
+
+    @staticmethod
+    def _cooldown_active(closed_at: str | None, now: datetime, hours: int) -> bool:
+        if not closed_at or hours <= 0:
+            return False
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError) as error:
-            logger.error("Could not load coin selection skill output: %s", error)
-            return []
-        coins = []
-        for item in data.get("coins", []) if isinstance(data, dict) else []:
-            if not isinstance(item, dict):
-                continue
-            symbol = str(item.get("symbol", "")).strip().upper()
-            if symbol:
-                coins.append(symbol if symbol.endswith("USDT") else f"{symbol}{config.DEFAULT_QUOTE}")
-        return coins
+            closed = datetime.fromisoformat(closed_at.replace("Z", "+00:00"))
+        except ValueError:
+            logger.error("Ignoring invalid position close timestamp: %s", closed_at)
+            return True
+        if closed.tzinfo is None:
+            closed = closed.replace(tzinfo=timezone.utc)
+        return now.astimezone(timezone.utc) < closed.astimezone(timezone.utc) + timedelta(hours=hours)
 
     def analyze_coins(self, coins: list[str]) -> dict[str, dict[str, Any]]:
         if not coins or self.analysis_engine is None:
@@ -188,6 +214,7 @@ class HourlyTradingManager:
         }
         mode = str(getattr(config.config, "TRADING_MODE", "paper")).lower()
         run_date = now.date().isoformat()
+        now_ms = int(now.timestamp() * 1000)
         risk_state = self.risk_manager.state_store.load()
         manual_stop = bool(risk_state.get("manual_stop"))
         stop_trading = manual_stop
@@ -208,9 +235,24 @@ class HourlyTradingManager:
                     )
             for position in self.broker.open_positions():
                 try:
-                    candle_data, success = load_candles(position.symbol, "1h")
-                    candles = candle_data.get("candles", []) if success else []
-                    synced = self.broker.sync_position(position, candles[-1] if candles else None)
+                    candle = None
+                    if position.mode == "paper":
+                        update_result = update_candle_data(position.symbol, "1h")
+                        candle_data, success = load_candles(position.symbol, "1h")
+                        candles = (
+                            candle_data.get("candles", [])
+                            if success and isinstance(candle_data, dict)
+                            else []
+                        )
+                        if (
+                            isinstance(update_result, dict)
+                            and update_result.get("success")
+                            and self._candles_are_valid(candles, "1h")
+                            and int(candles[-1]["close_time"])
+                            == self._expected_candle_close_time(now_ms, "1h")
+                        ):
+                            candle = candles[-1]
+                    synced = self.broker.sync_position(position, candle)
                     self.trading_store.record_position(
                         signal_id=position.signal_id,
                         symbol=synced.symbol,
@@ -229,6 +271,7 @@ class HourlyTradingManager:
                         oco_order_id=synced.oco_order_id,
                         take_profit_order_id=synced.take_profit_order_id,
                         stop_loss_order_id=synced.stop_loss_order_id,
+                        close_reason=synced.close_reason,
                     )
                     if synced.state == "CLOSED":
                         self._notify(
@@ -239,7 +282,24 @@ class HourlyTradingManager:
                 except Exception as error:
                     logger.exception("Could not reconcile position %s", position.symbol)
                     entry["errors"].append(f"{position.symbol} reconciliation: {error}")
+                    stop_trading = True
+                    entry["status"] = "STOPPED"
+                    entry["stop_reasons"].append(
+                        f"Positionsabgleich für {position.symbol} fehlgeschlagen"
+                    )
                     self._notify(f"Position reconciliation failed for {position.symbol}: {error}", entry)
+
+            unresolved_positions = [
+                position for position in self.broker.open_positions()
+                if position.state in {"PENDING", "OPEN", "UNKNOWN"}
+            ]
+            if unresolved_positions:
+                stop_trading = True
+                entry["status"] = "STOPPED"
+                reason = "Offene Positionen konnten nicht sicher abgeglichen/geschützt werden"
+                if reason not in entry["stop_reasons"]:
+                    entry["stop_reasons"].append(reason)
+                self._notify(f"Trading stopped: {reason}", entry)
 
             entry["equity"] = self.broker.equity()
             entry["wallet_usdc"] = self.broker.free_usdc()
@@ -266,49 +326,69 @@ class HourlyTradingManager:
                 entry["stop_reasons"].extend(risk["reasons"])
                 self._notify(f"Trading stopped: {'; '.join(risk['reasons'])}", entry)
 
-            now_ms = int(now.timestamp() * 1000)
+            if not entry["selected_coins"]:
+                raise RuntimeError("TRADE_COINS is empty; no coins are configured")
+            invalid_coins = [
+                coin for coin in entry["selected_coins"]
+                if not coin.endswith("USDC") or coin not in config.config.COINS
+            ]
+            if invalid_coins:
+                raise ValueError(f"Unsupported USDC trading symbols: {', '.join(invalid_coins)}")
+
             for coin in entry["selected_coins"]:
+                signal_id: int | None = None
                 try:
-                    update_candle_data(coin, "1h")
-                    update_candle_data(coin, "4h")
+                    update_1h = update_candle_data(coin, "1h")
+                    update_4h = update_candle_data(coin, "4h")
                     data_1h, success_1h = load_candles(coin, "1h")
                     data_4h, success_4h = load_candles(coin, "4h")
-                    candles_1h = data_1h.get("candles", []) if success_1h else []
-                    candles_4h = data_4h.get("candles", []) if success_4h else []
+                    candles_1h = data_1h.get("candles", []) if success_1h and isinstance(data_1h, dict) else []
+                    candles_4h = data_4h.get("candles", []) if success_4h and isinstance(data_4h, dict) else []
 
                     latest_1h = candles_1h[-1] if candles_1h else None
-                    if latest_1h is None or int(latest_1h["close_time"]) >= now_ms:
-                        signal = None
-                        reason = "Kerze fehlt oder ist noch nicht geschlossen"
-                        price = 0.0
-                        atr = None
-                        close_time = int(latest_1h["close_time"]) if latest_1h else 0
+                    latest_4h = candles_4h[-1] if candles_4h else None
+                    candle_error = None
+                    if not isinstance(update_1h, dict) or not update_1h.get("success"):
+                        candle_error = "1h-Kerzen konnten nicht aktualisiert werden"
+                    elif not isinstance(update_4h, dict) or not update_4h.get("success"):
+                        candle_error = "4h-Kerzen konnten nicht aktualisiert werden"
+                    elif not success_1h or not success_4h:
+                        candle_error = "Kerzendaten konnten nicht geladen werden"
+                    elif not self._candles_are_valid(candles_1h, "1h"):
+                        candle_error = "1h-Kerzen fehlen oder sind unvollständig"
+                    elif not self._candles_are_valid(candles_4h, "4h"):
+                        candle_error = "4h-Kerzen fehlen oder sind unvollständig"
+                    elif int(latest_1h["close_time"]) != self._expected_candle_close_time(now_ms, "1h"):
+                        candle_error = "Letzte 1h-Kerze fehlt, ist offen oder veraltet"
+                    elif int(latest_4h["close_time"]) != self._expected_candle_close_time(now_ms, "4h"):
+                        candle_error = "Letzte 4h-Kerze fehlt, ist offen oder veraltet"
+
+                    if candle_error:
+                        from backend.trading.models import Signal
+                        signal = Signal(
+                            coin,
+                            "NO_TRADE",
+                            f"Daten: {candle_error}",
+                            int(latest_1h["close_time"]) if latest_1h else 0,
+                            float(latest_1h.get("close", 0.0)) if latest_1h else 0.0,
+                            None,
+                        )
                     else:
                         signal = evaluate(coin, candles_1h, candles_4h)
-                        reason = signal.reason
-                        price = signal.price
-                        atr = signal.atr
-                        close_time = signal.candle_close_time
-                        if now_ms - close_time > 2 * 60 * 60 * 1000:
-                            reason = "Kerze fehlt oder ist alt"
-                            close_time = int(latest_1h["close_time"])
-
-                    if signal is None:
-                        from backend.trading.models import Signal
-                        signal = Signal(coin, "NO_TRADE", reason, close_time, price, atr)
 
                     signal_id = self.trading_store.record_signal(
                         run_id,
                         coin,
                         signal.candle_close_time,
                         signal.action,
-                        reason,
+                        signal.reason,
                         signal.price,
                         signal.atr,
+                        mode=mode,
                     )
                     entry["analysis_results"][coin] = {
                         "action": signal.action,
-                        "reason": reason,
+                        "reason": signal.reason,
                         "price": signal.price,
                         "atr": signal.atr,
                         "signal_id": signal_id,
@@ -316,9 +396,13 @@ class HourlyTradingManager:
 
                     if signal.action == "BUY":
                         if stop_trading:
-                            entry["analysis_results"][coin]["plan_rejection"] = (
+                            rejection_reason = (
                                 "; ".join(entry["stop_reasons"]) or "Tägliches Risikolimit erreicht"
                             )
+                            self.trading_store.finalize_signal(
+                                signal_id, "NO_TRADE", rejection_reason
+                            )
+                            entry["analysis_results"][coin]["plan_rejection"] = rejection_reason
                             continue
                         existing_position = self.trading_store.position_for_signal(signal_id)
                         if existing_position is not None:
@@ -326,27 +410,52 @@ class HourlyTradingManager:
                                 f"Signal bereits verarbeitet (Position {existing_position['state']})"
                             )
                             continue
+                        open_positions = self.broker.open_positions()
+                        cooldown_close = self.trading_store.last_stop_loss_close(coin, mode)
+                        cooldown_active = self._cooldown_active(
+                            cooldown_close,
+                            now,
+                            int(getattr(config.config, "COOLDOWN_HOURS", 4)),
+                        )
                         plan = build_plan(
                             signal,
                             equity=self.broker.equity(),
                             free_usdc=self.broker.free_usdc(),
-                            open_positions=len(self.broker.open_positions()),
+                            open_positions=len(open_positions),
+                            symbol_already_open=self.trading_store.has_open_position(coin, mode),
+                            cooldown_active=cooldown_active,
                         )
                         if hasattr(plan, "quote_amount"):
-                            mode = str(getattr(config.config, "TRADING_MODE", "paper")).lower()
                             client_order_id = f"{mode}-{coin}-{signal.candle_close_time}"
-                            position_id = self.trading_store.record_position(
-                                signal_id=signal_id,
-                                symbol=coin,
-                                mode=str(getattr(config.config, "TRADING_MODE", "paper")).lower(),
-                                state="PENDING",
-                                qty=0.0,
-                                entry_price=signal.price,
-                                stop_price=signal.price - plan.stop_distance,
-                                target_price=signal.price + plan.reward_ratio * plan.stop_distance,
-                                opened_at=berlin_now().isoformat(),
-                                client_order_id=client_order_id,
-                            )
+                            try:
+                                position_id = self.trading_store.reserve_position(
+                                    signal_id=signal_id,
+                                    symbol=coin,
+                                    mode=mode,
+                                    entry_price=signal.price,
+                                    stop_price=signal.price - plan.stop_distance,
+                                    target_price=signal.price + plan.reward_ratio * plan.stop_distance,
+                                    opened_at=berlin_now().isoformat(),
+                                    client_order_id=client_order_id,
+                                )
+                            except sqlite3.IntegrityError:
+                                existing_position = self.trading_store.position_for_signal(signal_id)
+                                if existing_position is not None:
+                                    rejection_reason = "Signal wurde bereits von einem anderen Lauf reserviert"
+                                elif self.trading_store.has_open_position(coin, mode):
+                                    rejection_reason = "Positionslimit: offene Position wurde parallel reserviert"
+                                    self.trading_store.finalize_signal(
+                                        signal_id, "NO_TRADE", rejection_reason
+                                    )
+                                else:
+                                    raise
+                                entry["analysis_results"][coin]["plan_rejection"] = rejection_reason
+                                continue
+                            if position_id is None:
+                                entry["analysis_results"][coin]["plan_rejection"] = (
+                                    "Signal wurde bereits von einem anderen Lauf reserviert"
+                                )
+                                continue
                             self.trading_store.update_order(
                                 client_order_id,
                                 "PENDING",
@@ -362,11 +471,17 @@ class HourlyTradingManager:
                                     signal_id=signal_id,
                                 )
                             except BrokerError as error:
+                                decision_action = "NO_TRADE" if error.state == "FAILED" else "UNKNOWN"
+                                self.trading_store.finalize_signal(
+                                    signal_id,
+                                    decision_action,
+                                    f"Order {error.state}: {error}",
+                                )
                                 pending = self.trading_store.position_for_signal(signal_id) or {}
                                 self.trading_store.record_position(
                                     signal_id=signal_id,
                                     symbol=coin,
-                                    mode=str(getattr(config.config, "TRADING_MODE", "paper")).lower(),
+                                    mode=mode,
                                     state=error.state,
                                     qty=float(pending.get("qty") or 0),
                                     entry_price=float(pending.get("entry_price") or signal.price),
@@ -406,6 +521,12 @@ class HourlyTradingManager:
                                 oco_order_id=position.oco_order_id,
                                 take_profit_order_id=position.take_profit_order_id,
                                 stop_loss_order_id=position.stop_loss_order_id,
+                                close_reason=position.close_reason,
+                            )
+                            self.trading_store.finalize_signal(
+                                signal_id,
+                                "BUY",
+                                f"Order geschützt ({position.state})",
                             )
                             self.trading_store.update_order(
                                 client_order_id,
@@ -467,15 +588,54 @@ class HourlyTradingManager:
                                 entry,
                             )
                         else:
+                            self.trading_store.finalize_signal(
+                                signal_id, "NO_TRADE", plan.reason
+                            )
                             entry["analysis_results"][coin]["plan_rejection"] = plan.reason
                 except Exception as error:
                     logger.exception("Hourly trading failed for %s", coin)
                     entry["errors"].append(f"{coin}: {error}")
                     self._notify(f"Trading error for {coin}: {error}", entry)
+                    if signal_id is not None:
+                        position = self.trading_store.position_for_signal(signal_id)
+                        action = (
+                            "UNKNOWN"
+                            if position and position["state"] in {"PENDING", "OPEN", "PROTECTED", "UNKNOWN"}
+                            else "NO_TRADE"
+                        )
+                        self.trading_store.finalize_signal(
+                            signal_id,
+                            action,
+                            f"Fehler: {error}; Ausführung vor erneutem Versuch abgleichen",
+                        )
                     if coin not in entry["analysis_results"] or "signal_id" not in entry["analysis_results"][coin]:
+                        from backend.trading.models import Signal
+                        failed_signal = Signal(
+                            coin,
+                            "NO_TRADE",
+                            f"Datenfehler: {error}",
+                            self._expected_candle_close_time(now_ms, "1h"),
+                            0.0,
+                            None,
+                        )
+                        failed_signal_id = self.trading_store.record_signal(
+                            run_id,
+                            coin,
+                            failed_signal.candle_close_time,
+                            failed_signal.action,
+                            failed_signal.reason,
+                            failed_signal.price,
+                            failed_signal.atr,
+                            mode=mode,
+                        )
+                        if self.trading_store.position_for_signal(failed_signal_id) is None:
+                            self.trading_store.finalize_signal(
+                                failed_signal_id, "NO_TRADE", failed_signal.reason
+                            )
                         entry["analysis_results"][coin] = {
-                            "action": "NO_TRADE",
-                            "reason": f"Datenfehler: {error}",
+                            "action": failed_signal.action,
+                            "reason": failed_signal.reason,
+                            "signal_id": failed_signal_id,
                         }
             if entry["errors"]:
                 entry["status"] = "ERROR"

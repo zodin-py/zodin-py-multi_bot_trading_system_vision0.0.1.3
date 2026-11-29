@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from backend.hourly_trading_manager import HourlyTradingManager
@@ -49,6 +49,46 @@ def test_scheduler_runs_at_full_hour_plus_sixty_seconds():
     next_run = HourlyTradingManager.next_full_hour_plus_grace(now)
 
     assert next_run == datetime(2026, 11, 29, 11, 1, tzinfo=berlin)
+
+
+def test_stop_loss_cooldown_expires_at_configured_boundary():
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+
+    assert HourlyTradingManager._cooldown_active(
+        (now - timedelta(hours=3)).isoformat(),
+        now,
+        4,
+    )
+    assert not HourlyTradingManager._cooldown_active(
+        (now - timedelta(hours=4)).isoformat(),
+        now,
+        4,
+    )
+
+
+def test_coin_selection_uses_only_configured_symbols(tmp_path, monkeypatch):
+    from backend import config
+
+    monkeypatch.setattr(config.config, "TRADE_COINS", [])
+    manager = HourlyTradingManager.__new__(HourlyTradingManager)
+    manager.project_root = tmp_path
+    selection_file = tmp_path / "backend" / "News_card" / "today-coins.json"
+    selection_file.parent.mkdir(parents=True)
+    selection_file.write_text('{"coins": [{"symbol": "ADA"}]}', encoding="utf-8")
+
+    assert manager.load_selected_coins() == []
+
+
+def test_live_mode_uses_documented_environment_variables(monkeypatch):
+    from backend.config import TradingConfig
+
+    monkeypatch.setenv("TRADING_MODE", "live")
+    monkeypatch.setenv("TRADING_LIVE_CONFIRM", "yes")
+
+    settings = TradingConfig(_env_file=None)
+
+    assert settings.TRADING_MODE == "live"
+    assert settings.TRADING_LIVE_CONFIRM == "yes"
 
 
 def test_post_route_requires_api_token(monkeypatch):

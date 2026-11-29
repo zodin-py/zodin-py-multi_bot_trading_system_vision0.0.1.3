@@ -46,3 +46,4 @@ class Position:
     oco_order_id: str | None = None
     take_profit_order_id: str | None = None
     stop_loss_order_id: str | None = None
+    close_reason: str | None = None

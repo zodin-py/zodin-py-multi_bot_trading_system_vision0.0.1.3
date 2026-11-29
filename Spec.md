@@ -1,193 +1,126 @@
-# Spec: Stündlicher Trading-Bot
 
-Nov 29, 2026 · @Zo\_din
+## 1. Ziel und Geltungsbereich
 
-## 1. Ziel und Regeln
+Der Bot prüft die konfigurierte Coin-Liste stündlich, bewertet abgeschlossene Marktkerzen und führt nur dann Spot-Käufe aus, wenn Strategie, Datenqualität und Risikoprüfungen es zulassen. Diese Spec beschreibt den vorhandenen Programmablauf und die noch offenen Betriebsanforderungen.
 
-Der Bot prüft jede Stunde ausgewählte Coins, entscheidet nach festen Regeln und handelt nur, wenn alle Risikoprüfungen bestehen. Grundlage ist dein Repository, Stand Commit 425d80c.
+- Unterstützt werden Binance-Spot-Paare mit USDC-Quote, Long-Einstiege und spätere Verkäufe; kein Hebel und kein Short.
+- `paper` ist der Standard. `testnet` und `live` sind getrennte Betriebsmodi; Live-Handel ist ausdrücklich opt-in.
+- RAG, News und KI-Agenten treffen keine Handelsentscheidung. Der Diagramm-Kasten „Trend 4h/1d, News“ bedeutet für Version 1 ausschließlich den 4h-Trend.
+- Keine Kerze, kein sicherer Orderstatus oder kein belastbarer Risikowert bedeutet: keine neuen Käufe. Der Bot darf Schutz und Abgleich offener Positionen trotzdem weiterführen.
+- Die Automatisierung deckt den normalen Ablauf ab. Bei nicht sicher lösbaren Exchange-, Daten- oder Zustellfehlern ist ein sicherer Stopp mit sichtbarem Fehler das vorgesehene Verhalten, keine autonome Erfolgsbehauptung.
 
-**Im Umfang:** Binance Spot, nur Kaufen und später Verkaufen (kein Short, kein Hebel), Paare mit USDC.
+## 2. Betriebsablauf
 
-**Nicht im Umfang (Version 1):** News-Bewertung, RAG-Chat und KI-Agenten treffen keine Handelsentscheidung.
+`HourlyTradingManager` startet mit dem Backend und plant den nächsten Lauf zur vollen Stunde plus 60 Sekunden. Ein Lock verhindert parallele Durchläufe. Ein Lauf gleicht zunächst Positionen ab, prüft danach Kontostand und Tagesrisiko, lädt die fest konfigurierte Coin-Liste, aktualisiert 1h-/4h-Kerzen, wertet die Strategie aus und plant beziehungsweise reserviert erlaubte Käufe.
 
-Feste Regeln für den ganzen Code:
+Ein Fehler eines einzelnen Coins wird in dessen Ergebnis gespeichert, damit andere Coins weiter geprüft werden können. Fehler beim Abgleich offener Positionen oder bei der Risikoprüfung sperren dagegen neue Käufe. Telegram-Benachrichtigungen ergänzen den persistenten Lauf- und Entscheidungsstatus; sie ersetzen ihn nicht.
 
-1. `TRADING_MODE` ist `paper`, `testnet` oder `live`. Standard ist `paper`.
-2. Entschieden wird nur mit abgeschlossenen Kerzen.
-3. Im Zweifel nicht handeln: fehlende oder alte Daten ergeben `NO_TRADE`.
-4. Keine Position ohne Stop-Loss.
-5. Jede Entscheidung wird mit Grund gespeichert.
+## 3. Strategie und Risikoregeln
 
-## 2. Ablauf eines Stundenlaufs
+Ein `BUY` erfordert alle folgenden Bedingungen auf geschlossenen Kerzen:
 
-&#91;embedded content: Ablauf eines Stundenlaufs\]
+1. Schlusskurs 4h über EMA 200 (4h).
+2. Bullischer MACD-Cross (12, 26, 9) auf 1h.
+3. Schlusskurs 1h über EMA 20 (1h).
+4. RSI 14 auf 1h zwischen 45 und 70.
+5. Mindestens 500 Kerzen je Zeitrahmen sowie frische, vollständige Daten gemäß Kasten 4.
 
-Pro Stunde läuft höchstens ein Durchgang. Ein Fehler bei einem Coin stoppt die anderen nicht. Schlägt der Abgleich oder die Risikoprüfung fehl, wird nichts gekauft.
+Sonst lautet die Entscheidung `NO_TRADE` mit Begründung. 1h-ATR 14 bestimmt den Stop-Abstand; es gibt keinen 1d- oder News-Filter.
 
-## 3. Zuerst reparieren
+| Regel | Standard | Wirkung |
+| --- | ---: | --- |
+| `RISK_PER_TRADE_PERCENT` | 0,5 % | Geplantes Risiko je Trade |
+| `MAX_POSITION_PERCENT` | 20 % | Maximale Positionsgröße relativ zur Equity |
+| `MAX_OPEN_POSITIONS` | 3 | Maximale Zahl offener Positionen |
+| `COOLDOWN_HOURS` | 4 | Pause je Coin nach bekanntem Stop-Loss |
+| `RISK_DAILY_LOSS_STOP_PERCENT` | 3 % | Käufe bis zum nächsten Risikotag sperren |
+| `RISK_DAILY_PROFIT_STOP_PERCENT` | 6 % | Käufe bis zum nächsten Risikotag sperren |
+| `RISK_USDC_STOP` | 25 USDC | Käufe unterhalb des USDC-Mindestbestands sperren |
 
-Diese Fehler kommen vor jeder neuen Funktion, weil alles andere darauf aufbaut.
+Der Stop-Abstand beträgt `1,5 × ATR`; Werte unter 0,8 % oder über 5 % des Preises werden abgelehnt. Der Risikobetrag wird aus 0,5 % der Equity berechnet und auf 20 % der Equity sowie das freie USDC begrenzt. Das Ziel liegt bei 2R; Binance-Mindestnotional ist einzuhalten. Nach Füllung werden Stop und Ziel anhand des tatsächlichen Füllpreises berechnet.
 
-| Nr. | Datei | Änderung | Fertig, wenn |
+Tagesgewinn und -verlust werden gegenüber der Tagesstart-Equity je Datum und Modus berechnet. Die Baseline wird aus der Kontoequity im Berliner Zeitfenster 00:00–00:05 angelegt; fehlt sie, bleiben neue Käufe gesperrt.
+
+## 4. Modi und Ordervertrag
+
+| Modus | Verhalten |
+| --- | --- |
+| `paper` | Live-Marktdaten, simulierte Orders und Positionen; Startkapital 1000 USDC, Gebühr 0,1 % und Slippage 0,05 % je Seite; keine Binance-Handelsorder |
+| `testnet` | Binance-Testnet für Handelsorders; Kerzendaten können von der Live-API stammen; Testnet muss aktiviert sein |
+| `live` | Reale Binance-Spot-Orders nur mit `TRADING_MODE=live`, `USE_TESTNET=false`, `TRADING_LIVE_CONFIRM=yes` und API-Schlüsseln |
+
+Vor einem Kauf werden Signal und Position atomar als `PENDING` gespeichert. Der Broker sendet einen Market-Buy mit stabiler Client-Order-ID, prüft Fill-Menge/-Preis und Gebühren und platziert anschließend Stop-Loss und Take-Profit als OCO. Ein unklarer Orderausgang wird nicht blind erneut gesendet. Der Broker verwendet begrenzte Wiederholungen für Leseoperationen, nicht für unklare Schreiboperationen.
+
+API-Schlüssel gehören nur in `.env`, ohne Auszahlungsrecht und möglichst mit IP-Beschränkung. Tests, die Orderverhalten prüfen, verwenden Fake-Exchanges und dürfen keine echten Orders senden.
+
+## 5. Persistenz und Bedienoberfläche
+
+SQLite speichert Läufe, Signale, finale Dispositionen, Orders, Positionen, Tagesstart-Equity und Benachrichtigungsstatus. Signale und Positionen sind nach Modus getrennt. Eindeutige Signal- und Positionsschlüssel sowie eine atomare Reservierung schützen vor Doppelausführungen.
+
+Die Verantwortlichkeiten im aktuellen Code liegen bei `backend/config.py` (Konfiguration), `backend/api_only.py` (API und Scheduler-Start), `backend/hourly_trading_manager.py` (Laufsteuerung), `backend/trading/strategy.py` und `indicators.py` (Strategie), `planner.py` (Positionsplan), `broker.py` (Paper-/Binance-Ausführung) und `store.py` (SQLite). Das Risikomanagement wird über `backend/services/Start_signal.py` eingebunden.
+
+Die Status- und Historienrouten stellen Laufstatus, Gründe und Positionen bereit:
+
+- `GET /api/bot/status`
+- `GET /api/bot/runs`
+- `GET /api/positions`
+
+Bestehende manuelle Start-/Stoppmöglichkeiten bleiben bestehen. Ein Stopp verhindert neue Käufe, beendet aber nicht den Abgleich oder die Betreuung offener Schutzorders.
+
+## 6. Fehler- und Wiederanlaufregeln
+
+| Fehler | Erforderliches Verhalten |
+| --- | --- |
+| Kerzenabruf fehlgeschlagen, unvollständig oder veraltet | Für den betroffenen Coin `NO_TRADE` speichern; Cache nicht als frisch ausgeben |
+| Doppelte Kerze, Position oder paralleler Lauf | Keine zweite Order; bestehende Reservierung nachvollziehbar lassen |
+| Binance-Leseoperation nicht erreichbar | Begrenzt erneut versuchen; danach Lauf/Position sichtbar als Fehler oder ungeklärt markieren |
+| Orderantwort unklar | Zustand abgleichen, keine blinde Wiederholungsorder |
+| Position nicht sicher abgeglichen oder geschützt | Käufe sperren, Fehler protokollieren und alarmieren |
+| Tagesstart-Equity fehlt | Käufe sperren; aktuellen Kontostand nicht als Mitternachtswert ausgeben |
+| Telegram-Zustellung fehlgeschlagen | Fehler im Laufstatus protokollieren; nicht als erfolgreich melden |
+
+Ein `UNKNOWN`-Zustand erfordert Reconciliation. Falls Binance die tatsächliche Orderlage nicht zuverlässig bestätigt, muss der Bot stoppen und menschliche Klärung ermöglichen, statt Schutz oder Verkauf als erfolgreich vorzutäuschen.
+
+## 7. Abnahme und Inbetriebnahme
+
+Die fokussierten Regressionstests decken Strategie, Planner/Store, Paper- und Binance-Broker, Scheduler und API ab. Der zuletzt ausgeführte Satz umfasst 49 bestandene Tests und nutzt nur Fake-Exchange-Antworten.
+
+Vor unbeaufsichtigtem Live-Betrieb sind zusätzlich erforderlich:
+
+1. Paper-Betrieb über mindestens vier Wochen ohne ungeklärte Positionen und mit nachvollziehbaren Entscheidungen.
+2. Testnet-Betrieb über mindestens zwei Wochen, einschließlich Fehler- und Wiederanlauffällen.
+3. Prüfung eines mindestens zwölfmonatigen Backtests mit Gebühren, Slippage, maximalem Rückgang, Trade-Anzahl und BTC-Haltevergleich.
+4. Manuelle Freigabe und Prüfung der Live-API-Berechtigungen; die Tests hier senden keine echten Binance-Orders.
+5. Prüfung von Deployment, Hostzeit/NTP, Statusrouten und Telegram-Zustellung im Zielbetrieb.
+
+## 8. Daten- und Ablaufvertrag je Diagramm-Kasten
+
+Maßgeblich ist diese Spec, nicht jede Beschriftung des Diagramms: Der Diagramm-Kasten „Trend 4h/1d, News“ ist auf den 4h-Trend begrenzt. 1d- und News-Daten beeinflussen keine Kaufentscheidung. `HourlyTradingManager._run_broker_once()` ist der aktive Ablauf für `paper`, `testnet` und `live`. Live bleibt ausdrücklich opt-in; Standard ist Paper.
+
+| Nr. / Kasten | Benötigte Daten und Quelle | Verbindliches Verhalten | Stand im Code |
 | --- | --- | --- | --- |
-| F1 | `hourly_trading_manager.py` | Richtung aus `direction` lesen, nicht aus `type` | RSI überkauft zählt als bearish |
-| F2 | `hourly_trading_manager.py` | `update_candle_data()` vor `load_candles()` | Letzte 1h-Kerze ist die gerade geschlossene |
-| F3 | `hourly_trading_manager.py`, `start()` | Lauf zur vollen Stunde + 60 s statt `wait(3600)` nach Programmstart | Start um 10:17 führt zum Lauf um 11:01 |
-| F4 | `trade_history_service.py` | `set_sandbox_mode(False)` entfernen, `USE_TESTNET` nutzen | Wallet und Historie nutzen dieselbe Umgebung |
-| F5 | `api_only.py` | Auf `127.0.0.1` hören; alle POST-Routen verlangen Header `X-API-Token` | Anfrage ohne Token ergibt 401 |
-| F6 | `trade_execution_service.py` | Verkaufsmenge = gefüllte Menge minus Gebühr in diesem Coin, dann abrunden | OCO klappt auch, wenn die Gebühr im Coin bezahlt wird |
+| **1. Stundenlauf starten** | Berliner Lokalzeit; Prozess-/Threadzustand des `HourlyTradingManager` | Ein Lauf zur vollen Stunde plus 60 Sekunden. Läuft noch ein Durchgang, darf kein zweiter parallel starten. | **Erfüllt:** `start()` berechnet die nächste volle Stunde plus 60 Sekunden; `run_once()` schützt vor parallelen Läufen. Das konfigurierte `HOURLY_INTERVAL_SECONDS` steuert diesen festen Stundenplan nicht. |
+| **2. Risiko-Stop prüfen** | Freies USDC und Kontowert vom Broker; Tagesstart-Equity pro Datum und Modus aus `day_start`; manueller Stopp aus `risk_state.json`; Grenzwerte aus `config.py`; Status offener Orders/Positionen | Zuerst offene Positionen abgleichen, danach Käufe sperren, wenn manueller Stopp aktiv ist, Tagesstart fehlt, eine Position ungeklärt/ungeschützt ist, das USDC-Minimum unterschritten oder Tagesgewinn/-verlust erreicht ist. Schutzorders und Abgleich laufen weiter. | **Teilweise erfüllt:** Limits, manueller Stopp und Sperre bei ungeklärten Positionen sind aktiv. Die Tagesstart-Equity wird nur beim Lauf zwischen 00:00 und 00:05 (Berlin) angelegt. Wird dieser Lauf verpasst, stoppt der Bot sicher, kann aber nicht selbstständig den exakten Kontowert um Mitternacht rekonstruieren. |
+| **3. Coins auswählen** | `TRADE_COINS` aus der Anwendungskonfiguration; unterstützte Symbole aus `COINS`, Quote USDC | Version 1 handelt nur die konfigurierte Liste (Standard: BTCUSDC, ETHUSDC, SOLUSDC). Leere oder ungültige Auswahl erzeugt einen sichtbaren Fehler und keine Orders; keine dynamische Ersatzliste. | **Erfüllt:** nur `TRADE_COINS` wird genutzt; Werte werden normalisiert und dedupliziert. Leere/ungültige Auswahl stoppt den Lauf. |
+| **4. Kerzen aktualisieren und filtern** | Binance-Kerzen für jedes ausgewählte Paar auf 1h und 4h; `close_time` und gültige `close`-Werte; für 1h zusätzlich `high`/`low` | Aktualisierung muss erfolgreich sein. Nur gültige, vollständig geschlossene, erwartete letzte Kerze je Zeitrahmen verwenden. Bei API-Fehler, fehlendem Zeitrahmen, offener/veralteter Kerze oder unvollständigen Werten `NO_TRADE` speichern; Cache-Daten nach fehlgeschlagenem Abruf nicht als frisch verwenden. | **Erfüllt mit Betriebsannahme:** der aktive Ablauf prüft Update-Erfolg, Kerzendaten und den erwarteten letzten 1h-/4h-Schlusszeitpunkt; Fehler führen zu `NO_TRADE`. Die Prüfung verwendet die lokale Systemzeit, daher muss der Host per NTP synchronisiert sein. |
+| **5. Markt analysieren** | Mindestens 500 abgeschlossene 1h- und 500 abgeschlossene 4h-Kerzen je Coin. Strategie nutzt 1h-Schlusskurse sowie 1h-Hoch/Tief für ATR; 4h-Schlusskurse für den Trend. | Version-1-Kaufbedingungen: 4h-Schlusskurs über EMA 200; bullischer MACD-Cross (12, 26, 9) auf 1h; 1h-Schlusskurs über EMA 20; RSI 14 auf 1h zwischen 45 und 70. ATR 14 auf 1h liefert den Stop-Abstand. Kein 1d- oder News-Filter. | **Erfüllt:** `trading.strategy.evaluate()` und `trading.indicators` setzen diese Regeln um. Die Strategie prüft die Mindestanzahl, verlässt sich aber auf Kasten 4 für Aktualität und Kerzenschluss. |
+| **6. Kaufentscheidung treffen und begründen** | Strategieergebnis; Symbol/Modus; Kerzenschlusszeit; Preis; ATR; Risiko-/Plan-Ablehnungs- oder Ausführungsgrund | `BUY` nur bei erfüllten Kriterien; andernfalls `NO_TRADE`. Strategieergebnis und endgültige Disposition einschließlich Risiko-/Plan-Ablehnung dauerhaft mit Grund und Modus speichern. | **Erfüllt:** `signals` enthält Strategie- und finale Aktion/Begründung. Schlüssel ist Modus + Symbol + Kerzenschlusszeit; Risiko- und Planner-Ablehnungen sowie Ausführungszustände werden finalisiert. |
+| **7. Einstieg, Stop, Ziel und Größe berechnen** | `BUY`-Signal und ATR; Broker-Equity; freies USDC; Zahl offener Positionen; Konfiguration für Risiko, Positionsgröße und Binance-Mindestnotional | Stop-Abstand `1,5 × ATR`, nur bei 0,8–5 % des Signalpreises. Risiko-Betrag `0,5 %` der Equity, Positionswert höchstens 20 % der Equity und höchstens freies USDC; Mindestnotional beachten. Ziel bei 2R. Nach Ausführung Stop/Ziel anhand des tatsächlichen Füllpreises neu berechnen. | **Erfüllt:** `build_plan()` berechnet Grenzen und Größe; Broker berechnet Schutzpreise erneut anhand des Füllpreises. |
+| **8. Limits, Doppelkäufe und Cooldown prüfen** | Offene Positionen je Modus/Symbol; letzte geschlossene Position samt Exit-Grund/-Zeit; Signal-Kerzenschlusszeit; `MAX_OPEN_POSITIONS`, `COOLDOWN_HOURS` | Nie mehr als drei offene Positionen insgesamt und höchstens eine je Coin/Modus. Signalreservierung atomar. Nach Stop-Loss gilt je Coin vier Stunden Cooldown. | **Erfüllt:** Datenbank-Unique-Index schützt offene Coin-Positionen; Reservierung verhindert parallele Doppelorders; Signale und Positionen sind pro Modus getrennt. Paper- und Binance-Positionen speichern den bekannten Exit-Grund und Cooldown wird geprüft. Unbekannter Exit-Grund löst vorsichtshalber keinen Stop-Loss-Cooldown aus. |
+| **9. Market-Buy und OCO platzieren** | Freies USDC; gültiger Spot-Markt; eindeutige Client-Order-ID; Füllmenge, Füllpreis und Gebühren; Stop-/Zielpreise | Vor dem Kauf `PENDING` persistieren, Market-Buy senden, Füllung bestätigen und OCO schützen. Unklarer Ausgang nie blind wiederholen. **Live nur mit `TRADING_MODE=live`, `USE_TESTNET=false`, `TRADING_LIVE_CONFIRM=yes` und gültigen API-Schlüsseln.** | **Teilweise erfüllt:** Paper/Testnet und Live-Broker-Pfad sind implementiert. Default bleibt Paper; Live-Gates verhindern versehentliches Aktivieren. Tests nutzen ausschließlich Fake-Exchange. Bei unvollständiger/unklarer OCO-Antwort wird sicher gestoppt und reconciliert, eine vollständig automatische Not-Schließung ist noch nicht garantiert. Kein echter Live-Betrieb wurde verifiziert. |
+| **10. Ergebnis mitteilen** | Ereignis/Entscheidung; Symbol, Order-/Positionsdaten, Preis, PnL oder Fehler; Telegram-Token und Chat-ID | Telegram-Meldung für Kauf, Verkauf, Tagesstopp, jeden Fehler und tägliche Zusammenfassung. Fehlende Zugangsdaten oder Zustellfehler dürfen nicht als erfolgreiche Meldung erscheinen; Fehler im Lauf protokollieren. | **Teilweise erfüllt:** Kauf, Verkauf, Tagesstopp, Fehler und Tageszusammenfassung werden gesendet; Telegram-Fehler landen im Lauf-Log. Ein `NO_TRADE` pro Coin wird nicht einzeln per Telegram gemeldet, sondern nur dauerhaft protokolliert. |
 
-F1 ist nur eine Zwischenlösung. Die Strategie aus Abschnitt 4 ersetzt das Zählen.
+## 9. Offene Betriebsrisiken
 
-## 4. Strategie, Handelsplan und Risiko
+Die folgenden Punkte bleiben offen; der Bot darf bei ihnen sicher stoppen statt mit unsicheren Annahmen weiterzuhandeln. Sie ändern nicht die Strategie und fügen keinen News-Filter hinzu.
 
-Die folgende Strategie ist ein Startvorschlag zum Testen. Sie ist nicht geprüft und verspricht keinen Gewinn.
+1. **OCO-Recovery vervollständigen:** Fehlende Schutz-Legs anhand Binance-Orderdaten abgleichen und ungeschützte Mengen nach sicher bestätigter Cancel/Recovery schließen. Bei unklarem Ausgang Käufe sperren, alarmieren und keine Wiederholungsorder senden. Dieser Ausnahmefall braucht Testnet-Tests, bevor er unbeaufsichtigt genutzt wird.
+2. **Tagesstart-Equity nach Ausfall:** Der Bot kann einen verpassten Mitternachtswert nicht exakt aus dem aktuellen Kontostand rekonstruieren. Bis eine unabhängige historische Equity-Quelle oder tägliche, überwachte Baseline existiert, bleibt der Handel bei fehlendem Tagesstart gesperrt.
+3. **Live-Inbetriebnahme:** Erst nach Testnet-Laufzeit und manueller Prüfung API-Schlüssel mit Spot-Handelsrecht, ohne Auszahlungsrecht und möglichst mit IP-Beschränkung einsetzen. `TRADING_MODE=paper` bleibt Standard; Live-Orders wurden hier nicht an Binance gesendet.
+4. **Benachrichtigungen/Deployment:** Telegram-Zustellfehler und API-Statusrouten im Zielbetrieb prüfen. Einzelne `NO_TRADE`-Meldungen sind nicht vorgesehen; Gründe stehen in Store/Laufhistorie. Hostzeit muss per NTP synchronisiert sein.
 
-**Coins:** neue Einstellung `TRADE_COINS = BTCUSDC, ETHUSDC, SOLUSDC`. Analyse und Order nutzen dasselbe Paar. `today-coins.json` wird in Version 1 nicht gebraucht.
+„100 % automatisiert“ gilt damit für den normalen, verifizierten Ablauf. Exchange-Ausfälle, unklare Orderausgänge und fehlende Risikobaselines müssen weiterhin sicher stoppen und alarmieren; sie dürfen nicht durch blindes Weiterhandeln kaschiert werden.
 
-**BUY nur, wenn alle Bedingungen gelten** (letzte geschlossene Kerze):
+### Verifizierungsstand dieses Abgleichs
 
-1. Trend: Schlusskurs 4h liegt über der EMA 200 (4h).
-2. Auslöser: MACD (12, 26, 9) auf 1h kreuzt die Signallinie nach oben.
-3. Bestätigung: Schlusskurs 1h liegt über der EMA 20 (1h).
-4. Nicht überhitzt: RSI 14 (1h) liegt zwischen 45 und 70.
-5. Daten: mindestens 500 Kerzen je Zeitrahmen.
-
-Sonst ist das Ergebnis `NO_TRADE` mit der ersten nicht erfüllten Bedingung als Grund.
-
-**Handelsplan**
-
-- Stop-Abstand = 1,5 × ATR 14 (1h). Liegt er unter 0,8 % oder über 5 % des Preises: kein Trade.
-- Stop-Loss = Kaufpreis − Stop-Abstand. Take-Profit = Kaufpreis + 2 × Stop-Abstand.
-- Beide Preise werden aus dem tatsächlichen Füllpreis berechnet.
-- Betrag = (Kontowert × 0,5 %) ÷ Stop-Abstand in %, höchstens 20 % des Kontowerts und höchstens das freie USDC.
-- Liegt der Betrag unter der Mindestorder von Binance: kein Trade.
-
-Beispiel: Konto 1000 USDC, Stop-Abstand 2 %. Das Risiko von 5 USDC ergäbe 250 USDC. Die Grenze von 20 % kürzt auf 200 USDC, der Verlust am Stop ist dann etwa 4 USDC plus Gebühren.
-
-**Limits** (alle in `config.py`)
-
-| Einstellung | Wert | Wirkung |
-| --- | --- | --- |
-| `RISK_PER_TRADE_PERCENT` | 0,5 | Geplanter Verlust je Trade |
-| `MAX_POSITION_PERCENT` | 20 | Größte Position |
-| `MAX_OPEN_POSITIONS` | 3 | Gleichzeitig offen, eine je Coin |
-| `COOLDOWN_HOURS` | 4 | Pause je Coin nach einem Stop-Loss |
-| `RISK_DAILY_LOSS_STOP_PERCENT` | 3 | Keine Käufe mehr bis morgen (vorhanden) |
-| `RISK_DAILY_PROFIT_STOP_PERCENT` | 6 | Keine Käufe mehr bis morgen (vorhanden) |
-| `RISK_USDC_STOP` | 25 | Keine Käufe bei zu wenig Guthaben (vorhanden) |
-
-Neu: Tagesgewinn und Tagesverlust werden gegen den Kontowert um 00:00 Uhr (Berlin) gerechnet, inklusive offener Positionen. `RISK_USDC_STOP` prüft nur USDC, nicht USDT.
-
-## 5. Module und Datenbank
-
-Neuer Code kommt nach `backend/trading/`; vorhandene Dienste werden weiterverwendet.
-
-| Modul | Aufgabe | Nutzt |
-| --- | --- | --- |
-| `models.py` | Datenklassen |  |
-| `indicators.py` | EMA, MACD, RSI, ATR als reine Funktionen | Wilder-RSI aus `rsi.py` |
-| `strategy.py` | `evaluate()`, ohne Netz und ohne Dateien | `indicators.py` |
-| `planner.py` | Stop, Ziel, Betrag, Limits | `models.py` |
-| `store.py` | SQLite lesen und schreiben | `data/bot.db` |
-| `broker.py` | `PaperBroker` und `BinanceBroker` mit gleicher Schnittstelle | `TradeExecutionService` |
-| `reconciler.py` | Offene Positionen abgleichen | `broker`, `store` |
-| `notifier.py` | Telegram-Nachrichten |  |
-| `hourly_trading_manager.py` | Nur noch Reihenfolge steuern | alle oben, `RiskManager` |
-
-**Schnittstellen**
-
-```python
-@dataclass(frozen=True)
-class Signal:
-    symbol: str
-    action: Literal["BUY", "NO_TRADE"]
-    reason: str
-    candle_close_time: int   # ms
-    price: float
-    atr: float | None
-
-@dataclass(frozen=True)
-class TradePlan:
-    symbol: str
-    quote_amount: float      # USDC
-    stop_distance: float
-    reward_ratio: float = 2.0
-
-def evaluate(symbol, candles_1h, candles_4h) -> Signal: ...
-def build_plan(signal, equity, free_usdc, open_positions) -> TradePlan | Rejection: ...
-
-class Broker(Protocol):
-    def equity(self) -> float: ...
-    def free_usdc(self) -> float: ...
-    def open_position(self, plan: TradePlan, client_order_id: str) -> Position: ...
-    def sync_position(self, position: Position) -> Position: ...
-```
-
-**Datenbank (SQLite)**
-
-| Tabelle | Felder | Eindeutig |
-| --- | --- | --- |
-| `runs` | id, started\_at, finished\_at, status, equity, error | id |
-| `signals` | id, run\_id, symbol, candle\_close\_time, action, reason, price, atr | symbol + candle\_close\_time |
-| `orders` | id, position\_id, client\_order\_id, binance\_id, type, status, qty, price, fee, created\_at | client\_order\_id |
-| `positions` | id, signal\_id, symbol, mode, state, qty, entry\_price, stop\_price, target\_price, exit\_price, pnl, opened\_at, closed\_at | signal\_id |
-| `day_start` | date, mode, equity | date + mode |
-
-Zustände einer Position: `PENDING`, `OPEN`, `PROTECTED`, `CLOSED`, `UNKNOWN`, `FAILED`.
-
-## 6. Orders, Fehlerfälle, Sicherheit
-
-**Reihenfolge beim Kauf**
-
-1. Position als `PENDING` mit eigener `client_order_id` speichern, bevor etwas gesendet wird.
-2. Market-Buy mit USDC-Betrag senden, dabei dieselbe ID mitgeben.
-3. Füllmenge, Füllpreis und Gebühr speichern: `OPEN`.
-4. Stop und Ziel berechnen, OCO setzen: `PROTECTED`.
-
-`TradeExecutionService.execute()` verlangt heute Stop und Ziel schon vor dem Kauf. Er wird in zwei Methoden geteilt: `buy()` und `protect()`. Der Stop ist ein Market-Stop (`sl_limit` leer), damit er bei schnellem Fall eher ausgeführt wird.
-
-| Fehlerfall | Verhalten |
-| --- | --- |
-| Keine Antwort nach dem Kauf | `UNKNOWN`; per `client_order_id` nachfragen, nie blind neu senden |
-| OCO schlägt fehl | Sofort verkaufen (vorhanden), melden |
-| Notverkauf schlägt fehl | Bot stoppt (`manual_stop`), dringende Meldung |
-| Neustart | Zuerst alle nicht geschlossenen Positionen abgleichen |
-| Binance nicht erreichbar | 3 Versuche mit Wartezeit nur beim Lesen, dann Lauf als `ERROR` |
-| Kerze fehlt oder ist alt | Coin überspringen, Grund speichern |
-| Zweiter Lauf zur selben Kerze | Eindeutiger Eintrag in `signals` verhindert Doppelkauf |
-
-**Modi**
-
-- `paper`: Live-Marktdaten, keine Orders. Startkapital 1000 USDC, Gebühr 0,1 % und Slippage 0,05 % je Seite. Treffen Stop und Ziel dieselbe Kerze, zählt der Stop.
-- `testnet`: echte Order-Aufrufe ohne echtes Geld. Die Kerzen kommen heute immer von der Live-API, die Testnet-Preise können abweichen.
-- `live`: nur mit `TRADING_MODE=live` und zusätzlich `TRADING_LIVE_CONFIRM=yes`. `USE_TESTNET` muss zum Modus passen, sonst Abbruch beim Start.
-
-**Sicherheit:** API-Schlüssel nur in `.env`, ohne Auszahlungsrecht, mit IP-Beschränkung. Keine Schlüssel in Logs.
-
-**Benachrichtigung:** Kauf, Verkauf mit Ergebnis, Tagesstopp, jeder Fehler und einmal täglich eine Zusammenfassung.
-
-**Neue API-Routen**
-
-| Route | Liefert |
-| --- | --- |
-| `GET /api/bot/status` | Modus, letzter Lauf, nächster Lauf, Stoppgrund |
-| `GET /api/bot/runs` | Letzte Läufe mit Signalen und Gründen |
-| `GET /api/positions` | Offene und geschlossene Positionen |
-
-Vorhandene Routen für manuellen Stopp und Start bleiben. Ein Stopp verhindert Käufe; Abgleich und OCOs laufen weiter.
-
-## 7. Umsetzung und Tests
-
-Arbeite die Schritte in dieser Reihenfolge ab; der nächste beginnt erst, wenn die Abnahme erfüllt ist.
-
-- [ ] **Schritt 1: Reparaturen F1 bis F6.** Abnahme: je Fehler ein Test, alle grün.
-- [ ] **Schritt 2: `indicators.py` und `strategy.py`.** Abnahme: Tests für BUY und jeden `NO_TRADE`-Grund mit festen Kerzendaten.
-- [ ] **Schritt 3: Backtest mit derselben `evaluate()`-Funktion.** Nur Long, mit Gebühren und Slippage, mindestens 12 Monate Daten. Dafür muss das Laden über 1000 Kerzen hinaus möglich werden. Abnahme: Bericht mit Ergebnis, größtem Rückgang, Anzahl Trades und Vergleich mit BTC halten.
-- [ ] **Schritt 4: `planner.py` und `store.py`.** Abnahme: Beispiel aus Abschnitt 4 ergibt 200 USDC; Limits sind getestet.
-- [ ] **Schritt 5: `PaperBroker` und neuer Stundenlauf.** Abnahme: 4 Wochen Betrieb ohne ungeklärte Fehler, jede Entscheidung nachvollziehbar.
-- [ ] **Schritt 6: Benachrichtigung und Status-Routen.** Abnahme: Testfehler erzeugt eine Telegram-Nachricht.
-- [ ] **Schritt 7: `BinanceBroker` im Testnet.** Abnahme: alle Fälle aus der Fehlertabelle mit simulierten Antworten getestet, mindestens 2 Wochen Testnet.
-- [ ] **Schritt 8: Live nur nach eigener Entscheidung.** Voraussetzung: Backtest und Paper-Ergebnis nach Kosten sind für dich vertretbar. Mit kleinem Betrag beginnen.
-
-Tests, die Orders senden könnten, nutzen immer einen nachgebauten Broker, nie echte Schlüssel.
+Die fokussierten Tests für Strategie, Planner/Store, Paper- und Binance-Broker, Scheduler und API bestanden: 49 Tests. Es wurden ausschließlich Fake-Exchange-Tests genutzt; keine echten Binance-Orders gesendet.

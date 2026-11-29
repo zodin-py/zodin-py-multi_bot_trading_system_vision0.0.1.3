@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Multi-Bot Trading System – UML & Lückenanalyse</title>
+<style>
+:root{--bg:#f7f7f5;--fg:#1c1c1a;--mut:#6b6b66;--card:#fff;--bd:#dcdcd6;--ok:#1a7f4b;--no:#c0392b;--wa:#b7791f;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#161615;--fg:#ececea;--mut:#9a9a94;--card:#1f1f1d;--bd:#34342f;--ok:#4cc38a;--no:#ef7b6f;--wa:#e0b05a}}
+:root[data-theme="dark"]{--bg:#161615;--fg:#ececea;--mut:#9a9a94;--card:#1f1f1d;--bd:#34342f;--ok:#4cc38a;--no:#ef7b6f;--wa:#e0b05a}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:980px;margin:0 auto;padding:20px 16px 60px}
+h1{font-size:1.6rem;margin:.2em 0}h2{font-size:1.2rem;margin:2em 0 .5em}
+p.s{color:var(--mut);margin:.2em 0 1em}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px;margin:12px 0}
+.scroll{overflow-x:auto}
+.item{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-top:1px solid var(--bd)}
+.item:first-child{border-top:0}
+.item b{display:block}.item small{color:var(--mut)}
+.tag{font-size:.72rem;border:1px solid currentColor;border-radius:99px;padding:0 8px;white-space:nowrap}
+.hi{color:var(--no)}.mid{color:var(--wa)}.lo{color:var(--mut)}
+select{background:var(--card);color:var(--fg);border:1px solid var(--bd);border-radius:8px;padding:4px;font:inherit;font-size:.85rem}
+.bar{height:8px;background:var(--bd);border-radius:9px;overflow:hidden}.bar i{display:block;height:100%;background:var(--ok);width:0;transition:width .3s}
+</style>
+</head>
+<body>
+<main>
+<h1>Multi-Bot Trading System</h1>
+<p class="s">Stündliche Krypto-Analyse → Signal → Risiko-Check → Order. Soll-Architektur und Lückenanalyse. Markiere unten, was du schon hast.</p>
+
+<h2>1. Komponenten-Diagramm</h2>
+<div class="card scroll"><pre class="mermaid">
+flowchart TB
+  SCH["Scheduler<br/>stündlich, nach Kerzenschluss"]
+  subgraph DATA["Daten-Schicht"]
+    EX["Exchange API<br/>Binance / Bybit / …"]
+    DF["DataFetcher<br/>OHLCV, Orderbook"]
+    DV["DataValidator<br/>Lücken, Duplikate, nur geschlossene Kerzen"]
+    DB[("Datenbank / Cache")]
+  end
+  subgraph ANA["Analyse-Schicht"]
+    IND["IndicatorEngine<br/>RSI, MACD, EMA, ATR"]
+    REG["MarketRegime<br/>Trend / Range / Volatil"]
+  end
+  subgraph BOTS["Bot-Schicht"]
+    B1["Bot A<br/>Trendfolge"]
+    B2["Bot B<br/>Mean Reversion"]
+    B3["Bot C<br/>Breakout"]
+  end
+  AGG["SignalAggregator<br/>Konflikte lösen, Gewichtung"]
+  subgraph RISK["Risiko-Schicht"]
+    RM["RiskManager<br/>Positionsgröße, Max-Drawdown, Tageslimit"]
+    KS["KillSwitch"]
+  end
+  subgraph EXE["Ausführung"]
+    OM["OrderManager<br/>Limit/Market, Retry, Idempotenz"]
+    PM["PositionManager<br/>SL/TP auf der Börse"]
+    ST[("State-Store<br/>Positionen, Orders")]
+  end
+  subgraph OBS["Betrieb"]
+    LOG["Logger / Trade-Journal"]
+    MON["Monitoring + Alerts<br/>Telegram"]
+    PERF["Performance-Report<br/>Sharpe, Drawdown, Winrate"]
+  end
+  SCH --> DF
+  DF <--> EX
+  DF --> DV --> DB
+  DB --> IND --> REG
+  IND --> B1 & B2 & B3
+  REG --> B1 & B2 & B3
+  B1 & B2 & B3 -->|Signal| AGG
+  AGG --> RM
+  KS -.stoppt.-> OM
+  RM -->|freigegeben| OM
+  OM <--> EX
+  OM --> PM --> ST
+  ST --> RM
+  OM --> LOG
+  PM --> LOG
+  LOG --> MON
+  LOG --> PERF
+</pre></div>
+
+<h2>2. Ablauf eines Stundenzyklus</h2>
+<div class="card scroll"><pre class="mermaid">
+sequenceDiagram
+  participant S as Scheduler
+  participant D as DataFetcher
+  participant A as Analyse
+  participant B as Bots
+  participant G as Aggregator
+  participant R as RiskManager
+  participant O as OrderManager
+  participant X as Börse
+  S->>D: Zyklus starten (xx:00:05)
+  D->>X: Kerzen holen
+  X-->>D: OHLCV
+  D->>A: validierte Daten
+  A->>B: Indikatoren + Regime
+  B->>G: Signale (BUY / SELL / HOLD)
+  G->>R: aggregiertes Signal
+  alt Risiko ok
+    R->>O: Order mit Größe, SL, TP
+    O->>X: Order senden
+    X-->>O: Bestätigung / Fill
+    O->>S: Zustand speichern
+  else Risiko verletzt
+    R-->>S: verworfen + Log
+  end
+  S->>S: Alert + Journal
+</pre></div>
+
+<h2>3. Lebenszyklus einer Position</h2>
+<div class="card scroll"><pre class="mermaid">
+stateDiagram-v2
+  [*] --> Signal
+  Signal --> Abgelehnt: Risiko-Check fehlgeschlagen
+  Signal --> OrderGesendet: Risiko-Check ok
+  OrderGesendet --> TeilWeise: Partial Fill
+  OrderGesendet --> Offen: Fill
+  OrderGesendet --> Fehler: Timeout / Reject
+  Fehler --> OrderGesendet: Retry
+  TeilWeise --> Offen
+  Offen --> Geschlossen: TP / SL / Exit-Signal
+  Offen --> Geschlossen: KillSwitch
+  Geschlossen --> [*]
+  Abgelehnt --> [*]
+</pre></div>
+
+<h2>4. Was fehlt oft? Deine Checkliste</h2>
+<p class="s">Wähle pro Punkt den Status. Der Fortschrittsbalken zeigt, wie nah du an „live-tauglich" bist.</p>
+<div class="card">
+  <div class="bar"><i id="pb"></i></div>
+  <small id="pt" style="color:var(--mut)"></small>
+  <div id="list"></div>
+</div>
+
+<h2>5. Empfohlene Reihenfolge</h2>
+<div class="card">
+<ol>
+<li>Datenvalidierung und Scheduler absichern</li>
+<li>Backtest mit Gebühren und Slippage, danach Walk-Forward-Test</li>
+<li>RiskManager und KillSwitch</li>
+<li>Paper-Trading für mindestens 2–4 Wochen</li>
+<li>State-Persistenz, Reconciliation und Alerts</li>
+<li>Live mit sehr kleinem Kapital</li>
+</ol>
+<p class="s">Hinweis: Das ist keine Anlageberatung. Kein Bot garantiert Gewinne, und du kannst Geld verlieren.</p>
+</div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+<script>
+const items=[
+["Backtesting mit Gebühren + Slippage","Ohne realistische Kosten sehen fast alle Strategien profitabel aus.","hi"],
+["Paper-Trading-Modus","Gleicher Code wie live, aber simulierte Orders. Pflicht vor echtem Geld.","hi"],
+["RiskManager mit harten Limits","Max. Risiko pro Trade (z. B. 1 %), Tagesverlust-Limit, Max-Drawdown, max. offene Positionen.","hi"],
+["KillSwitch","Stoppt alles bei Fehlern, Drawdown oder API-Ausfall und schließt optional Positionen.","hi"],
+["Stop-Loss liegt auf der Börse","Ein stündlicher Check reicht nicht. Bei Crash oder Bot-Absturz muss der SL bereits bei der Börse liegen.","hi"],
+["Nur abgeschlossene Kerzen (kein Look-ahead)","Signale nie auf der laufenden Kerze berechnen, sonst weichen Backtest und Live voneinander ab.","hi"],
+["State-Persistenz + Reconciliation","Nach Neustart Positionen und Orders mit der Börse abgleichen, damit nichts doppelt gekauft wird.","hi"],
+["Order-Ausführung robust","Retry, Timeout, Partial Fills, Mindestgrößen, Rate-Limits, Client-Order-ID gegen Doppelorders.","mid"],
+["SignalAggregator für mehrere Bots","Was passiert, wenn Bot A kauft und Bot B verkauft? Dazu Gesamt-Exposure und Korrelation.","mid"],
+["Robuster Scheduler","Zyklus kurz nach Kerzenschluss starten, nicht nach sleep(3600), weil der Drift sich summiert. Doppelläufe verhindern.","mid"],
+["Datenvalidierung","Lücken, Duplikate, Zeitzonen (UTC), fehlerhafte Ticks und Fallback bei API-Ausfall.","mid"],
+["Monitoring + Alerts (Telegram)","Meldung bei Trade, Fehler, Heartbeat. Du merkst sonst nicht, wenn der Bot still steht.","mid"],
+["Trade-Journal + Logging","Pro Trade: Grund, Signalwerte, Einstieg, Ausstieg, Gebühren. Daraus lernst du später.","mid"],
+["Performance-Metriken","Sharpe, Max-Drawdown, Winrate, Expectancy, Vergleich mit Buy-and-Hold.","mid"],
+["Out-of-Sample- / Walk-Forward-Validierung","Schutz vor Overfitting durch zu viel Parameter-Tuning.","mid"],
+["API-Key-Sicherheit","Nur Trade-Rechte, kein Withdraw, IP-Whitelist, Keys in .env oder Secret-Store, nie im Repo.","hi"],
+["Konfiguration getrennt vom Code","Parameter in YAML oder JSON, pro Bot und Umgebung (paper/live).","lo"],
+["Tests","Unit-Tests für Indikatoren und RiskManager, Integrationstest mit Mock-Börse.","lo"]
+];
+const lab={hi:"kritisch",mid:"wichtig",lo:"gut zu haben"};
+const L=document.getElementById("list");
+let st={};
+try{st=JSON.parse(localStorage.getItem("tbs")||"{}")}catch(e){}
+function upd(){
+  const v=items.map((_,i)=>st[i]||"no");
+  const sc=v.reduce((a,x)=>a+(x==="ok"?1:x==="part"?.5:0),0);
+  document.getElementById("pb").style.width=(sc/items.length*100)+"%";
+  document.getElementById("pt").textContent=sc+" von "+items.length+" Punkten erfüllt";
+}
+items.forEach((it,i)=>{
+  const d=document.createElement("div");d.className="item";
+  d.innerHTML='<div style="flex:1"><b>'+it[0]+'</b><small>'+it[1]+'</small></div><span class="tag '+it[2]+'">'+lab[it[2]]+'</span>';
+  const s=document.createElement("select");
+  [["no","fehlt"],["part","teilweise"],["ok","vorhanden"]].forEach(o=>{const op=document.createElement("option");op.value=o[0];op.textContent=o[1];s.appendChild(op)});
+  s.value=st[i]||"no";
+  s.onchange=()=>{st[i]=s.value;try{localStorage.setItem("tbs",JSON.stringify(st))}catch(e){};upd()};
+  d.appendChild(s);L.appendChild(d);
+});
+upd();
+const dark=matchMedia("(prefers-color-scheme: dark)").matches;
+mermaid.initialize({startOnLoad:true,theme:dark?"dark":"default",securityLevel:"loose",flowchart:{useMaxWidth:false}});
+</script>
+</body>
+</html>

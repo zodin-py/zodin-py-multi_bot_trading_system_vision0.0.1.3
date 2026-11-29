@@ -31,13 +31,16 @@ class TradingStore:
                 CREATE TABLE IF NOT EXISTS signals (
                     id INTEGER PRIMARY KEY,
                     run_id INTEGER,
+                    mode TEXT NOT NULL DEFAULT 'paper',
                     symbol TEXT,
                     candle_close_time INTEGER,
                     action TEXT,
                     reason TEXT,
                     price REAL,
                     atr REAL,
-                    UNIQUE(symbol, candle_close_time)
+                    final_action TEXT,
+                    final_reason TEXT,
+                    UNIQUE(mode, symbol, candle_close_time)
                 );
                 CREATE TABLE IF NOT EXISTS orders (
                     id INTEGER PRIMARY KEY,
@@ -69,7 +72,8 @@ class TradingStore:
                     entry_order_id TEXT,
                     oco_order_id TEXT,
                     take_profit_order_id TEXT,
-                    stop_loss_order_id TEXT
+                    stop_loss_order_id TEXT,
+                    close_reason TEXT
                 );
                 CREATE TABLE IF NOT EXISTS day_start (
                     date TEXT,
@@ -95,6 +99,64 @@ class TradingStore:
             ):
                 if name not in position_columns:
                     connection.execute(f"ALTER TABLE positions ADD COLUMN {name} TEXT")
+            if "close_reason" not in position_columns:
+                connection.execute("ALTER TABLE positions ADD COLUMN close_reason TEXT")
+
+            signal_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(signals)").fetchall()
+            }
+            if "mode" not in signal_columns:
+                connection.execute("ALTER TABLE signals RENAME TO signals_legacy")
+                connection.execute("""
+                    CREATE TABLE signals (
+                        id INTEGER PRIMARY KEY,
+                        run_id INTEGER,
+                        mode TEXT NOT NULL DEFAULT 'paper',
+                        symbol TEXT,
+                        candle_close_time INTEGER,
+                        action TEXT,
+                        reason TEXT,
+                        price REAL,
+                        atr REAL,
+                        final_action TEXT,
+                        final_reason TEXT,
+                        UNIQUE(mode, symbol, candle_close_time)
+                    )
+                """)
+                final_action = (
+                    "COALESCE(final_action, action)"
+                    if "final_action" in signal_columns
+                    else "action"
+                )
+                final_reason = (
+                    "COALESCE(final_reason, reason)"
+                    if "final_reason" in signal_columns
+                    else "reason"
+                )
+                connection.execute(f"""
+                    INSERT INTO signals (
+                        id, run_id, mode, symbol, candle_close_time, action, reason,
+                        price, atr, final_action, final_reason
+                    )
+                    SELECT id, run_id, 'paper', symbol, candle_close_time, action, reason,
+                        price, atr, {final_action}, {final_reason}
+                    FROM signals_legacy
+                """)
+                connection.execute("DROP TABLE signals_legacy")
+                signal_columns = {
+                    row["name"]
+                    for row in connection.execute("PRAGMA table_info(signals)").fetchall()
+                }
+            for name in ("final_action", "final_reason"):
+                if name not in signal_columns:
+                    connection.execute(f"ALTER TABLE signals ADD COLUMN {name} TEXT")
+
+            connection.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS one_active_position_per_symbol_mode
+                ON positions (mode, symbol)
+                WHERE state IN ('PENDING', 'OPEN', 'PROTECTED', 'UNKNOWN')
+            """)
 
     def table_names(self) -> list[str]:
         with self._connect() as connection:
@@ -127,24 +189,33 @@ class TradingStore:
         reason: str,
         price: float,
         atr: float | None,
+        mode: str = "paper",
     ) -> int:
         with self._connect() as connection:
             cursor = connection.execute(
                 """
                 INSERT INTO signals
-                    (run_id, symbol, candle_close_time, action, reason, price, atr)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(symbol, candle_close_time) DO NOTHING
+                    (run_id, mode, symbol, candle_close_time, action, reason, price, atr,
+                     final_action, final_reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mode, symbol, candle_close_time) DO NOTHING
                 """,
-                (run_id, symbol, candle_close_time, action, reason, price, atr),
+                (run_id, mode, symbol, candle_close_time, action, reason, price, atr, action, reason),
             )
             if cursor.lastrowid:
                 return int(cursor.lastrowid)
             row = connection.execute(
-                "SELECT id FROM signals WHERE symbol = ? AND candle_close_time = ?",
-                (symbol, candle_close_time),
+                "SELECT id FROM signals WHERE mode = ? AND symbol = ? AND candle_close_time = ?",
+                (mode, symbol, candle_close_time),
             ).fetchone()
             return int(row["id"])
+
+    def finalize_signal(self, signal_id: int, action: str, reason: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE signals SET final_action = ?, final_reason = ? WHERE id = ?",
+                (action, reason, signal_id),
+            )
 
     def record_day_start(self, date: str, mode: str, equity: float) -> None:
         with self._connect() as connection:
@@ -183,6 +254,7 @@ class TradingStore:
         oco_order_id: str | None = None,
         take_profit_order_id: str | None = None,
         stop_loss_order_id: str | None = None,
+        close_reason: str | None = None,
     ) -> int:
         with self._connect() as connection:
             cursor = connection.execute(
@@ -191,8 +263,8 @@ class TradingStore:
                     signal_id, symbol, mode, state, qty, entry_price,
                     stop_price, target_price, exit_price, pnl, opened_at, closed_at,
                     client_order_id, entry_order_id, oco_order_id,
-                    take_profit_order_id, stop_loss_order_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    take_profit_order_id, stop_loss_order_id, close_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(signal_id) DO UPDATE SET
                     state=excluded.state,
                     qty=excluded.qty,
@@ -206,13 +278,14 @@ class TradingStore:
                     entry_order_id=COALESCE(excluded.entry_order_id, positions.entry_order_id),
                     oco_order_id=COALESCE(excluded.oco_order_id, positions.oco_order_id),
                     take_profit_order_id=COALESCE(excluded.take_profit_order_id, positions.take_profit_order_id),
-                    stop_loss_order_id=COALESCE(excluded.stop_loss_order_id, positions.stop_loss_order_id)
+                    stop_loss_order_id=COALESCE(excluded.stop_loss_order_id, positions.stop_loss_order_id),
+                    close_reason=COALESCE(excluded.close_reason, positions.close_reason)
                 """,
                 (
                     signal_id, symbol, mode, state, qty, entry_price,
                     stop_price, target_price, exit_price, pnl, opened_at, closed_at,
                     client_order_id, entry_order_id, oco_order_id,
-                    take_profit_order_id, stop_loss_order_id,
+                    take_profit_order_id, stop_loss_order_id, close_reason,
                 ),
             )
             if cursor.lastrowid:
@@ -221,6 +294,41 @@ class TradingStore:
                 ).fetchone()
                 return int(row["id"])
             return int(cursor.lastrowid or 0)
+
+    def reserve_position(
+        self,
+        signal_id: int,
+        symbol: str,
+        mode: str,
+        entry_price: float,
+        stop_price: float,
+        target_price: float,
+        opened_at: str,
+        client_order_id: str,
+    ) -> int | None:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO positions (
+                    signal_id, symbol, mode, state, qty, entry_price,
+                    stop_price, target_price, opened_at, client_order_id
+                ) VALUES (?, ?, ?, 'PENDING', 0, ?, ?, ?, ?, ?)
+                ON CONFLICT(signal_id) DO NOTHING
+                """,
+                (
+                    signal_id,
+                    symbol,
+                    mode,
+                    entry_price,
+                    stop_price,
+                    target_price,
+                    opened_at,
+                    client_order_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                return None
+            return int(cursor.lastrowid)
 
     def record_order(
         self,
@@ -250,15 +358,44 @@ class TradingStore:
             )
             return int(cursor.lastrowid)
 
-    def open_positions(self) -> list[dict[str, Any]]:
+    def open_positions(self, mode: str | None = None) -> list[dict[str, Any]]:
+        query = """
+            SELECT * FROM positions
+            WHERE state IN ('PENDING', 'OPEN', 'PROTECTED', 'UNKNOWN')
+        """
+        params: tuple[str, ...] = ()
+        if mode is not None:
+            query += " AND mode = ?"
+            params = (mode,)
         with self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT * FROM positions
-                WHERE state IN ('PENDING', 'OPEN', 'PROTECTED', 'UNKNOWN')
-                """
-            ).fetchall()
+            rows = connection.execute(query, params).fetchall()
         return [dict(row) for row in rows]
+
+    def has_open_position(self, symbol: str, mode: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM positions
+                WHERE symbol = ? AND mode = ?
+                    AND state IN ('PENDING', 'OPEN', 'PROTECTED', 'UNKNOWN')
+                LIMIT 1
+                """,
+                (symbol, mode),
+            ).fetchone()
+        return row is not None
+
+    def last_stop_loss_close(self, symbol: str, mode: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT closed_at FROM positions
+                WHERE symbol = ? AND mode = ? AND state = 'CLOSED'
+                    AND close_reason = 'STOP_LOSS' AND closed_at IS NOT NULL
+                ORDER BY id DESC LIMIT 1
+                """,
+                (symbol, mode),
+            ).fetchone()
+        return str(row["closed_at"]) if row else None
 
     def position_for_signal(self, signal_id: int) -> dict[str, Any] | None:
         with self._connect() as connection:

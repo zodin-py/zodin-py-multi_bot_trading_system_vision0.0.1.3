@@ -162,7 +162,7 @@ class PaperBroker:
         position: Position,
         candle: dict[str, Any] | None = None,
     ) -> Position:
-        if position.state not in {"OPEN", "PROTECTED"}:
+        if position.state not in {"OPEN", "PROTECTED", "UNKNOWN"}:
             return position
 
         if candle is None:
@@ -192,6 +192,7 @@ class PaperBroker:
                 "exit_price": exit_fill,
                 "pnl": pnl,
                 "closed_at": datetime.now(timezone.utc).isoformat(),
+                "close_reason": "STOP_LOSS" if low <= position.stop_price else "TAKE_PROFIT",
             }
         )
         self._positions[position.client_order_id] = closed
@@ -223,8 +224,6 @@ class BinanceBroker:
             getattr(config.config, "TRADING_LIVE_CONFIRM", "")
         ).lower() != "yes":
             raise ValueError("Live trading requires TRADING_LIVE_CONFIRM=yes")
-        if self.mode == "live":
-            raise ValueError("Live broker is not enabled in the Testnet implementation")
         if str(getattr(config.config, "DEFAULT_QUOTE", "USDC")).upper() != "USDC":
             raise ValueError("BinanceBroker only supports USDC-quoted pairs")
         if not config.config.BINANCE_API_KEY or not config.config.BINANCE_SECRET_KEY:
@@ -554,10 +553,24 @@ class BinanceBroker:
                 "exit_price": exit_price,
                 "pnl": pnl,
                 "closed_at": datetime.now(timezone.utc).isoformat(),
+                "close_reason": self._oco_close_reason(filled_report, position),
             }
         )
         self._positions[position.client_order_id] = closed
         return closed
+
+    @staticmethod
+    def _oco_close_reason(
+        report: dict[str, Any],
+        position: Position,
+    ) -> str | None:
+        order_id = str(report.get("orderId", ""))
+        order_type = str(report.get("type", "")).upper()
+        if order_id == position.stop_loss_order_id or "STOP_LOSS" in order_type:
+            return "STOP_LOSS"
+        if order_id == position.take_profit_order_id or order_type == "LIMIT_MAKER":
+            return "TAKE_PROFIT"
+        return None
 
     def _reconcile_unprotected(self, position: Position) -> Position:
         if not position.client_order_id:
@@ -645,7 +658,7 @@ class BinanceBroker:
 
     def open_positions(self) -> list[Position]:
         if self.trading_store is not None:
-            for row in self.trading_store.open_positions():
+            for row in self.trading_store.open_positions(mode=self.mode):
                 client_order_id = row.get("client_order_id") or ""
                 if not client_order_id:
                     continue
@@ -668,9 +681,11 @@ class BinanceBroker:
                     oco_order_id=row.get("oco_order_id"),
                     take_profit_order_id=row.get("take_profit_order_id"),
                     stop_loss_order_id=row.get("stop_loss_order_id"),
+                    close_reason=row.get("close_reason"),
                 )
                 self._positions[client_order_id] = position
         return [
             position for position in self._positions.values()
-            if position.state in {"PENDING", "OPEN", "PROTECTED", "UNKNOWN"}
+            if position.mode == self.mode
+            and position.state in {"PENDING", "OPEN", "PROTECTED", "UNKNOWN"}
         ]

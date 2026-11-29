@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -31,8 +31,16 @@ class TradingConfig(BaseSettings):
     BINANCE_SECRET_KEY: str = Field(default='', repr=False, description='Binance Secret Key')
 
     USE_TESTNET: bool = Field(default=True, description='Use Binance Testnet')
-    TRADING_MODE: str = Field(default='paper', description='paper, testnet, or live')
-    TRADING_LIVE_CONFIRM: str = Field(default='', repr=False)
+    TRADING_MODE: str = Field(
+        default='paper',
+        validation_alias=AliasChoices('TRADING_MODE', 'TRADING_TRADING_MODE'),
+        description='paper, testnet, or live',
+    )
+    TRADING_LIVE_CONFIRM: str = Field(
+        default='',
+        validation_alias=AliasChoices('TRADING_LIVE_CONFIRM', 'TRADING_TRADING_LIVE_CONFIRM'),
+        repr=False,
+    )
     API_TOKEN: str = Field(default='', repr=False, description='Local API write-token')
     TELEGRAM_BOT_TOKEN: str = Field(default='', repr=False)
     TELEGRAM_CHAT_ID: str = Field(default='', repr=False)

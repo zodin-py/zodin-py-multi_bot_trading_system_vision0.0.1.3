@@ -7,9 +7,15 @@ def build_plan(
     equity: float,
     free_usdc: float,
     open_positions: int,
+    symbol_already_open: bool = False,
+    cooldown_active: bool = False,
 ) -> TradePlan | Rejection:
     if signal.action != "BUY":
         return Rejection(signal.symbol, signal.reason)
+    if symbol_already_open:
+        return Rejection(signal.symbol, "Positionslimit: Coin hat bereits eine offene Position")
+    if cooldown_active:
+        return Rejection(signal.symbol, "Cooldown: Stop-Loss-Pause für diesen Coin ist aktiv")
     if signal.atr is None or signal.atr <= 0 or signal.price <= 0:
         return Rejection(signal.symbol, "Risiko: ATR fehlt oder ist ungültig")
 

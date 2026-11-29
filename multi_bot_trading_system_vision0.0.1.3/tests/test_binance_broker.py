@@ -179,6 +179,7 @@ def test_sync_closes_a_filled_oco_leg(broker_config):
     assert closed.state == "CLOSED"
     assert closed.exit_price == 1040.0
     assert closed.pnl == pytest.approx(7.96)
+    assert closed.close_reason == "TAKE_PROFIT"
 
 
 def test_balance_reads_retry_three_attempts(broker_config):
@@ -224,13 +225,22 @@ def test_binance_broker_reloads_stored_positions(broker_config, tmp_path):
     assert positions[0].oco_order_id == "10"
 
 
-def test_live_mode_remains_disabled_even_with_confirmation(monkeypatch, broker_config):
+def test_live_mode_uses_live_endpoint_when_explicitly_confirmed(monkeypatch, broker_config):
     monkeypatch.setattr(config.config, "TRADING_MODE", "live")
     monkeypatch.setattr(config.config, "USE_TESTNET", False)
     monkeypatch.setattr(config.config, "TRADING_LIVE_CONFIRM", "yes")
 
-    with pytest.raises(ValueError, match="not enabled"):
-        BinanceBroker(exchange=FakeExchange(), risk_manager=broker_config)
+    exchange = FakeExchange()
+    broker = BinanceBroker(exchange=exchange, risk_manager=broker_config)
+    position = broker.open_position(
+        TradePlan("BTCUSDC", quote_amount=200, stop_distance=20),
+        "trade-live-confirmed",
+    )
+
+    assert broker.mode == "live"
+    assert exchange.sandbox is False
+    assert position.state == "PROTECTED"
+    assert len(exchange.buy_calls) == 1
 
 
 def test_oco_failure_attempts_immediate_market_close(broker_config):
