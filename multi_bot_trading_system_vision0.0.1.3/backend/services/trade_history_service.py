@@ -30,7 +30,7 @@ class TradeHistoryService:
             )
 
         exchange = WalletService().exchange
-        exchange.set_sandbox_mode(False)
+        exchange.set_sandbox_mode(config.USE_TESTNET)
         try:
             exchange.load_time_difference()
             trades = []

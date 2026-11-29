@@ -38,6 +38,7 @@ def test_api_only_serves_swagger_ui_and_documents_registered_routes():
 
 def test_api_only_select_route_fetches_and_persists_candles(monkeypatch):
     api_only = _api_only_module()
+    monkeypatch.setattr(api_only.config.config, 'API_TOKEN', '')
     summary = {
         'success': True,
         'candles_loaded': 500,
@@ -54,6 +55,37 @@ def test_api_only_select_route_fetches_and_persists_candles(monkeypatch):
 
     assert response.status_code == 200
     assert response.get_json()['candles_loaded'] == 500
+
+
+def test_api_only_trade_execution_stays_protected_without_api_token(monkeypatch):
+    api_only = _api_only_module()
+    monkeypatch.setattr(api_only.config.config, 'API_TOKEN', '')
+
+    response = api_only.app.test_client().post(
+        '/api/trade/execute',
+        json={},
+    )
+
+    assert response.status_code == 503
+    assert response.get_json()['error'] == 'API token is not configured'
+
+
+def test_api_only_wallet_preserves_transient_failure_reason(monkeypatch):
+    from backend.services.wallet_service import WalletService
+
+    api_only = _api_only_module()
+    monkeypatch.setattr(
+        WalletService,
+        'get_wallet_sync',
+        lambda _self: {
+            'error': 'Wallet fetch failed: NetworkError',
+        },
+    )
+
+    response = api_only.app.test_client().get('/api/wallet')
+
+    assert response.status_code == 502
+    assert response.get_json()['error'] == 'Wallet fetch failed: NetworkError'
 
 
 def test_api_only_candles_route_returns_latest_requested_candles(monkeypatch):
@@ -107,13 +139,15 @@ def test_api_only_trades_route_rejects_invalid_limit():
     assert response.get_json()['error'] == 'limit must be a positive integer'
 
 
-def test_api_only_trade_execute_route_is_registered():
+def test_api_only_trade_execute_route_is_registered(monkeypatch):
     api_only = _api_only_module()
+    monkeypatch.setattr(api_only.config.config, 'API_TOKEN', 'test-token')
 
     response = api_only.app.test_client().post(
         '/api/trade/execute',
         data='not json',
         content_type='application/json',
+        headers={'X-API-Token': 'test-token'},
     )
 
     assert response.status_code == 400

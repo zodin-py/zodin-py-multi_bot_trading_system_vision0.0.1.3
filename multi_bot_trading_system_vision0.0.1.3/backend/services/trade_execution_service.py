@@ -163,6 +163,11 @@ class TradeExecutionService:
                 details={"entry_order_id": order.get("id")},
             ) from error
 
+        base_currency = symbol.split("/", 1)[0].upper()
+        base_fee = self._fee_in_currency(order, base_currency)
+        if base_fee is not None:
+            filled_quantity = float(exchange.amount_to_precision(symbol, filled_quantity - base_fee))
+
         if not math.isfinite(filled_quantity) or filled_quantity <= 0:
             raise TradeExecutionError(
                 "ORDER_FILL_UNKNOWN",
@@ -369,6 +374,37 @@ class TradeExecutionService:
         if not math.isfinite(number) or number <= 0:
             raise TradeExecutionError(error_code, f"Could not determine {label}", http_status)
         return number
+
+    @staticmethod
+    def _fee_in_currency(order: dict[str, Any], currency: str) -> float | None:
+        fees: list[dict[str, Any]] = []
+        if isinstance(order.get("fee"), dict):
+            fees.append(order["fee"])
+        if isinstance(order.get("fees"), list):
+            fees.extend(fee for fee in order["fees"] if isinstance(fee, dict))
+        for fill in order.get("fills", []) if isinstance(order.get("fills"), list) else []:
+            if isinstance(fill, dict):
+                if isinstance(fill.get("fee"), dict):
+                    fees.append(fill["fee"])
+                if isinstance(fill.get("commission"), (int, float)):
+                    fees.append({
+                        "cost": fill["commission"],
+                        "currency": fill.get("commissionAsset") or "",
+                    })
+
+        total = 0.0
+        found = False
+        for fee in fees:
+            if str(fee.get("currency", "")).upper() != currency:
+                continue
+            try:
+                cost = float(fee.get("cost", 0))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(cost) and cost >= 0:
+                total += cost
+                found = True
+        return total if found else None
 
     @staticmethod
     def _free_balance(wallet: dict[str, Any], asset: str) -> float:

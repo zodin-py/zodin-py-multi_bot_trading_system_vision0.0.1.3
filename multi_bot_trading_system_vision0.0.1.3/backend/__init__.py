@@ -10,6 +10,7 @@ from .config import (
     TIMEFRAMES,
     API_PORT,
     DASHBOARD_PORT,
+    DASHBOARD_HOST,
     INDICATOR_PARAMS,
     DEFAULT_QUOTE,
 )
@@ -23,6 +24,7 @@ __all__ = [
     'TIMEFRAMES',
     'API_PORT',
     'DASHBOARD_PORT',
+    'DASHBOARD_HOST',
     'INDICATOR_PARAMS',
     'DEFAULT_QUOTE',
 ]

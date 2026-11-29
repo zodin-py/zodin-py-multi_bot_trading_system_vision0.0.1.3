@@ -62,7 +62,7 @@ def test_risk_manager_persists_daily_stop_until_next_trading_day(tmp_path, monke
     state["status"] = "STOPPED"
     risk.state_store.save(state)
     resumed = risk.evaluate(
-        usdc_balance=10.0,
+        usdc_balance=100.0,
         profit=0.0,
         loss=0.0,
         performance_percent=0.0,
@@ -71,3 +71,25 @@ def test_risk_manager_persists_daily_stop_until_next_trading_day(tmp_path, monke
         now=now,
     )
     assert resumed["should_stop"] is False
+
+
+@pytest.mark.parametrize(
+    ("profit_percent", "loss_percent"),
+    [(6.0, 0.0), (0.0, 3.0)],
+)
+def test_risk_manager_stops_when_daily_limit_is_reached(
+    tmp_path, profit_percent, loss_percent
+):
+    risk = RiskManager(RiskStateStore(Path(tmp_path) / "risk_state.json"))
+
+    result = risk.evaluate(
+        usdc_balance=100.0,
+        profit=0.0,
+        loss=0.0,
+        performance_percent=0.0,
+        profit_percent=profit_percent,
+        loss_percent=loss_percent,
+        now=datetime(2026, 11, 18, 12, 0, tzinfo=ZoneInfo("Europe/Berlin")),
+    )
+
+    assert result["should_stop"] is True

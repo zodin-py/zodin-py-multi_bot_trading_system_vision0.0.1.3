@@ -26,6 +26,20 @@ cd ..\..
 
 Der Server liefert das Angular-Frontend aus `frontend/angular/dist/angular/browser` aus; ein Angular-Build ist erforderlich. Das Dashboard ist danach unter `http://127.0.0.1:5000` erreichbar. Die interaktive Swagger-Dokumentation mit „Try it out“ findest du unter `http://127.0.0.1:5000/docs`; das OpenAPI-Dokument liegt unter `http://127.0.0.1:5000/openapi.json`. Beim Laden eines Coins werden Marktdaten von Binance abgerufen; dafür ist eine Internetverbindung erforderlich.
 
+### Start mit Docker Compose
+
+Im Repository-Ordner mit `docker-compose.yml`:
+
+```powershell
+docker compose up --build -d
+docker compose ps
+```
+
+Das Dashboard ist unter `http://127.0.0.1:4200` (Angular) und
+`http://127.0.0.1:5000` (Flask) erreichbar. Beide Ports sind an localhost
+gebunden; Angular leitet `/api`-Anfragen intern an den Backend-Service weiter.
+Zum Beenden: `docker compose down`.
+
 Trade- und Hourly-Endpunkte können Orders auslösen. Teste diese nur, wenn Testnet korrekt konfiguriert ist.
 
 ## Tests
@@ -41,6 +55,20 @@ Binance-Schlüssel werden sicher in einer `.env`-Datei im Projektordner eingetra
 siehe [SETUP_GUIDE.md](./SETUP_GUIDE.md). Testnet ist standardmäßig aktiv. Für
 Live-Kontostand und Live-Orders muss `TRADING_USE_TESTNET=false` ausdrücklich
 gesetzt werden. Die API-Berechtigung für Auszahlungen darf nicht aktiviert sein.
+
+Der neue Stundenbot läuft standardmäßig mit `TRADING_MODE=paper`. Der öffentliche
+Kerzendaten-Refresh benötigt kein API-Token; geschützte POST-Routen verlangen
+`X-API-Token` passend zu `TRADING_API_TOKEN`. Optionale
+Telegram-Benachrichtigungen benötigen `TRADING_TELEGRAM_BOT_TOKEN` und
+`TRADING_TELEGRAM_CHAT_ID`. Status und Verlauf stehen unter
+`/api/bot/status`, `/api/bot/runs` und `/api/positions`.
+
+Für Binance Testnet müssen `TRADING_MODE=testnet` und `TRADING_USE_TESTNET=true`
+zusammenpassen. Live-Modus erfordert zusätzlich `TRADING_MODE=live`,
+`TRADING_USE_TESTNET=false` und `TRADING_LIVE_CONFIRM=yes`; Tests verwenden
+ausschließlich simulierte Exchange-Clients. Die Tages-Equity-Baseline wird
+kurz nach Mitternacht (Berlin) gespeichert; fehlt sie, bleiben neue Käufe bis
+zur nächsten Baseline gesperrt.
 
 ## Crypto Information Collector
 

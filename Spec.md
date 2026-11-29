@@ -1,130 +1,193 @@
-# KI-Trading-Agent mit spezialisierten Subagenten
+# Spec: Stündlicher Trading-Bot
 
-**Status:** Entwurf – Phase 1 (Datei- und Spezifikationsstruktur)  
-**Sprache:** Deutsch  
-**Bereich:** `multi_bot_trading_system_vision0.0.1.3/backend/agents/` und bestehender RAG-/Chat-Stack
+Nov 29, 2026 · @Zo\_din
 
-## Ziel
+## 1. Ziel und Regeln
 
-Der Nutzer soll im bestehenden LLM-Copilot Fragen zum Projekt und zu den verfügbaren Trading-Daten stellen können. Ein Hauptagent soll später je nach Frage passende spezialisierte Subagenten aufrufen, deren Ergebnisse zusammenführen und eine nachvollziehbare Einschätzung abgeben, ob ein Trade sinnvoll erscheint.
+Der Bot prüft jede Stunde ausgewählte Coins, entscheidet nach festen Regeln und handelt nur, wenn alle Risikoprüfungen bestehen. Grundlage ist dein Repository, Stand Commit 425d80c.
 
-Die Agenten sollen in separaten Markdown-Dateien beschrieben werden. Ihre konkreten Regeln, Strategien, Schwellenwerte und Entscheidungslogik werden erst in späteren Phasen ergänzt.
+**Im Umfang:** Binance Spot, nur Kaufen und später Verkaufen (kein Short, kein Hebel), Paare mit USDC.
 
-## Ist-Zustand und Abgrenzung
+**Nicht im Umfang (Version 1):** News-Bewertung, RAG-Chat und KI-Agenten treffen keine Handelsentscheidung.
 
-- Das Frontend besitzt bereits einen LLM-Copilot und sendet Chat-Anfragen an `/api/rag/chat`.
-- Im Backend existiert bereits ein RAG-Dienst mit Anthropic-API-Aufruf und Zugriff auf konfigurierte JSON-Wissensquellen.
-- Die Oberfläche antwortet laut Nutzer aktuell nicht zuverlässig. Die Ursache ist mit dieser Phase nicht diagnostiziert oder behoben.
-- Diese Phase erstellt nur die Agenten-Dateistruktur und die Spezifikation. Keine Laufzeitintegration, API-Änderung, Provider-Migration oder Trading-Logik.
-- Die vorhandene Integration ist vor einer späteren Implementierung zu prüfen und möglichst weiterzuverwenden.
+Feste Regeln für den ganzen Code:
 
-## Geplante Agentenstruktur
+1. `TRADING_MODE` ist `paper`, `testnet` oder `live`. Standard ist `paper`.
+2. Entschieden wird nur mit abgeschlossenen Kerzen.
+3. Im Zweifel nicht handeln: fehlende oder alte Daten ergeben `NO_TRADE`.
+4. Keine Position ohne Stop-Loss.
+5. Jede Entscheidung wird mit Grund gespeichert.
 
-| Datei | Aufgabe |
-|---|---|
-| `multi_bot_trading_system_vision0.0.1.3/backend/agents/orchestrator.md` | Hauptagent: Frage einordnen, relevante Subagenten auswählen, Ergebnisse zusammenführen und Rückfragen bzw. Grenzen kenntlich machen |
-| `multi_bot_trading_system_vision0.0.1.3/backend/agents/news_analyst.md` | Nachrichten und Ereignisse aus verfügbaren, zeitlich nachvollziehbaren Quellen untersuchen |
-| `multi_bot_trading_system_vision0.0.1.3/backend/agents/technical_analyst.md` | Kurs-, Candle- und Indikatordaten auswerten |
-| `multi_bot_trading_system_vision0.0.1.3/backend/agents/strategy_analyst.md` | Eine Frage anhand später festgelegter Strategien und vorhandener Strategiedaten beurteilen |
-| `multi_bot_trading_system_vision0.0.1.3/backend/agents/risk_analyst.md` | Risiken und fehlende Risikoinformationen anhand später festgelegter Vorgaben prüfen |
+## 2. Ablauf eines Stundenlaufs
 
-Die Markdown-Dateien sind in Phase 1 Rollen-Skelette, keine aktiv ausführbaren Agenten. Jede Datei bekommt einheitliche Metadaten und Abschnitte für Zweck, Eingaben, erlaubte Ressourcen/Werkzeuge, Ausgabeformat, Grenzen und spätere Regeln. Noch nicht definierte Regeln bleiben ausdrücklich als Platzhalter stehen.
+&#91;embedded content: Ablauf eines Stundenlaufs\]
 
-## Zielarchitektur für spätere Phasen
+Pro Stunde läuft höchstens ein Durchgang. Ein Fehler bei einem Coin stoppt die anderen nicht. Schlägt der Abgleich oder die Risikoprüfung fehl, wird nichts gekauft.
 
-1. Das Frontend sendet Frage und Gesprächsverlauf an das Backend.
-2. Das Backend prüft Eingaben und stellt den Modellzugriff ausschließlich serverseitig bereit.
-3. Ein Ressourcen-/Tool-Layer liefert nur für die Frage benötigte, freigegebene Daten.
-4. Der Hauptagent entscheidet, ob eine direkte Antwort ausreicht oder welche Subagenten benötigt werden.
-5. Subagenten erhalten nur die für ihre Aufgabe benötigten Daten und liefern Ergebnisse in einem gemeinsamen strukturierten Format zurück.
-6. Der Hauptagent fasst Belege, Unsicherheiten und gegebenenfalls widersprüchliche Ergebnisse zusammen.
-7. Die API liefert eine verständliche Antwort mit Status und Quellen-/Zeitangaben an das Frontend.
+## 3. Zuerst reparieren
 
-Die konkreten Bibliotheken, Agenten-Orchestrierung und Modellwahl sind vor der Implementierung anhand des bestehenden Backends zu entscheiden. Bestehende Anthropic-/RAG-Funktionen sollen nicht parallel oder doppelt aufgebaut werden.
+Diese Fehler kommen vor jeder neuen Funktion, weil alles andere darauf aufbaut.
 
-## Ressourcen und Zugriff
+| Nr. | Datei | Änderung | Fertig, wenn |
+| --- | --- | --- | --- |
+| F1 | `hourly_trading_manager.py` | Richtung aus `direction` lesen, nicht aus `type` | RSI überkauft zählt als bearish |
+| F2 | `hourly_trading_manager.py` | `update_candle_data()` vor `load_candles()` | Letzte 1h-Kerze ist die gerade geschlossene |
+| F3 | `hourly_trading_manager.py`, `start()` | Lauf zur vollen Stunde + 60 s statt `wait(3600)` nach Programmstart | Start um 10:17 führt zum Lauf um 11:01 |
+| F4 | `trade_history_service.py` | `set_sandbox_mode(False)` entfernen, `USE_TESTNET` nutzen | Wallet und Historie nutzen dieselbe Umgebung |
+| F5 | `api_only.py` | Auf `127.0.0.1` hören; alle POST-Routen verlangen Header `X-API-Token` | Anfrage ohne Token ergibt 401 |
+| F6 | `trade_execution_service.py` | Verkaufsmenge = gefüllte Menge minus Gebühr in diesem Coin, dann abrunden | OCO klappt auch, wenn die Gebühr im Coin bezahlt wird |
 
-„Alle Ressourcen sehen“ bedeutet Zugriff auf alle vom Backend ausdrücklich freigegebenen und für den Agenten registrierten Anwendungsdaten – nicht uneingeschränkten Zugriff auf Dateisystem, Umgebungsvariablen oder Geheimnisse.
+F1 ist nur eine Zwischenlösung. Die Strategie aus Abschnitt 4 ersetzt das Zählen.
 
-Als mögliche Datenquellen sind vor einer Implementierung die tatsächlich vorhandenen Schnittstellen und Daten zu prüfen, insbesondere:
+## 4. Strategie, Handelsplan und Risiko
 
-- RAG-Wissensquellen und deren Quellenmetadaten
-- Preis-, Candle- und Indikatordaten
-- Nachrichten und deren Veröffentlichungszeitpunkt/Quelle
-- Strategien und Analyseergebnisse
-- Wallet- und Trade-Daten, sofern verfügbar und für den Nutzer freigegeben
+Die folgende Strategie ist ein Startvorschlag zum Testen. Sie ist nicht geprüft und verspricht keinen Gewinn.
 
-Der Modellanbieter erhält niemals API-Schlüssel oder andere Zugangsdaten. Datenzugriff ist minimal, explizit, nachvollziehbar und zunächst lesend. Fehlende, veraltete oder nicht erreichbare Quellen müssen als solche ausgewiesen werden.
+**Coins:** neue Einstellung `TRADE_COINS = BTCUSDC, ETHUSDC, SOLUSDC`. Analyse und Order nutzen dasselbe Paar. `today-coins.json` wird in Version 1 nicht gebraucht.
 
-## Sicherheits- und Produktgrenzen
+**BUY nur, wenn alle Bedingungen gelten** (letzte geschlossene Kerze):
 
-- Die Agenten dürfen in allen geplanten Phasen zunächst nur analysieren und Empfehlungen formulieren.
-- Keine Order-Erstellung, -Änderung oder -Stornierung; keine Ausführung von Trades.
-- Keine erfundenen Marktwerte, Nachrichten, Quellen oder Indikatorwerte.
-- Jede datenbasierte Aussage soll, soweit möglich, Quelle und Datenzeitpunkt nennen.
-- Unzureichende oder widersprüchliche Daten führen zu einer Rückfrage oder einer klar gekennzeichneten unsicheren Einschätzung, nicht zu einer vorgetäuschten Gewissheit.
-- Konkrete Handelsregeln, Risikolimits und Entscheidungsgrenzen müssen vom Nutzer festgelegt und getestet werden, bevor der Agent Trade-Empfehlungen bewerten darf.
-- Modellfehler, fehlende Konfiguration, Timeouts und Backendfehler müssen sichtbar an die Oberfläche gelangen; keine leere oder scheinbar erfolgreiche Antwort.
+1. Trend: Schlusskurs 4h liegt über der EMA 200 (4h).
+2. Auslöser: MACD (12, 26, 9) auf 1h kreuzt die Signallinie nach oben.
+3. Bestätigung: Schlusskurs 1h liegt über der EMA 20 (1h).
+4. Nicht überhitzt: RSI 14 (1h) liegt zwischen 45 und 70.
+5. Daten: mindestens 500 Kerzen je Zeitrahmen.
 
-## Antwort- und Agentenvertrag (spätere Laufzeitintegration)
+Sonst ist das Ergebnis `NO_TRADE` mit der ersten nicht erfüllten Bedingung als Grund.
 
-Jeder Agent soll später ein strukturiertes Ergebnis liefern:
+**Handelsplan**
 
-```json
-{
-  "agent_id": "technical_analyst",
-  "status": "ok",
-  "summary": "Kurze Einschätzung",
-  "findings": [],
-  "sources": [],
-  "data_as_of": null,
-  "uncertainties": []
-}
+- Stop-Abstand = 1,5 × ATR 14 (1h). Liegt er unter 0,8 % oder über 5 % des Preises: kein Trade.
+- Stop-Loss = Kaufpreis − Stop-Abstand. Take-Profit = Kaufpreis + 2 × Stop-Abstand.
+- Beide Preise werden aus dem tatsächlichen Füllpreis berechnet.
+- Betrag = (Kontowert × 0,5 %) ÷ Stop-Abstand in %, höchstens 20 % des Kontowerts und höchstens das freie USDC.
+- Liegt der Betrag unter der Mindestorder von Binance: kein Trade.
+
+Beispiel: Konto 1000 USDC, Stop-Abstand 2 %. Das Risiko von 5 USDC ergäbe 250 USDC. Die Grenze von 20 % kürzt auf 200 USDC, der Verlust am Stop ist dann etwa 4 USDC plus Gebühren.
+
+**Limits** (alle in `config.py`)
+
+| Einstellung | Wert | Wirkung |
+| --- | --- | --- |
+| `RISK_PER_TRADE_PERCENT` | 0,5 | Geplanter Verlust je Trade |
+| `MAX_POSITION_PERCENT` | 20 | Größte Position |
+| `MAX_OPEN_POSITIONS` | 3 | Gleichzeitig offen, eine je Coin |
+| `COOLDOWN_HOURS` | 4 | Pause je Coin nach einem Stop-Loss |
+| `RISK_DAILY_LOSS_STOP_PERCENT` | 3 | Keine Käufe mehr bis morgen (vorhanden) |
+| `RISK_DAILY_PROFIT_STOP_PERCENT` | 6 | Keine Käufe mehr bis morgen (vorhanden) |
+| `RISK_USDC_STOP` | 25 | Keine Käufe bei zu wenig Guthaben (vorhanden) |
+
+Neu: Tagesgewinn und Tagesverlust werden gegen den Kontowert um 00:00 Uhr (Berlin) gerechnet, inklusive offener Positionen. `RISK_USDC_STOP` prüft nur USDC, nicht USDT.
+
+## 5. Module und Datenbank
+
+Neuer Code kommt nach `backend/trading/`; vorhandene Dienste werden weiterverwendet.
+
+| Modul | Aufgabe | Nutzt |
+| --- | --- | --- |
+| `models.py` | Datenklassen |  |
+| `indicators.py` | EMA, MACD, RSI, ATR als reine Funktionen | Wilder-RSI aus `rsi.py` |
+| `strategy.py` | `evaluate()`, ohne Netz und ohne Dateien | `indicators.py` |
+| `planner.py` | Stop, Ziel, Betrag, Limits | `models.py` |
+| `store.py` | SQLite lesen und schreiben | `data/bot.db` |
+| `broker.py` | `PaperBroker` und `BinanceBroker` mit gleicher Schnittstelle | `TradeExecutionService` |
+| `reconciler.py` | Offene Positionen abgleichen | `broker`, `store` |
+| `notifier.py` | Telegram-Nachrichten |  |
+| `hourly_trading_manager.py` | Nur noch Reihenfolge steuern | alle oben, `RiskManager` |
+
+**Schnittstellen**
+
+```python
+@dataclass(frozen=True)
+class Signal:
+    symbol: str
+    action: Literal["BUY", "NO_TRADE"]
+    reason: str
+    candle_close_time: int   # ms
+    price: float
+    atr: float | None
+
+@dataclass(frozen=True)
+class TradePlan:
+    symbol: str
+    quote_amount: float      # USDC
+    stop_distance: float
+    reward_ratio: float = 2.0
+
+def evaluate(symbol, candles_1h, candles_4h) -> Signal: ...
+def build_plan(signal, equity, free_usdc, open_positions) -> TradePlan | Rejection: ...
+
+class Broker(Protocol):
+    def equity(self) -> float: ...
+    def free_usdc(self) -> float: ...
+    def open_position(self, plan: TradePlan, client_order_id: str) -> Position: ...
+    def sync_position(self, position: Position) -> Position: ...
 ```
 
-Der Hauptagent soll eine Nutzerantwort mit mindestens folgenden Informationen erzeugen:
+**Datenbank (SQLite)**
 
-- verständliche Antwort auf die Frage
-- verwendete Agenten (falls Subagenten aufgerufen wurden)
-- Quellen und Datenzeitpunkte
-- Unsicherheiten oder fehlende Daten
-- bei einer später freigegebenen Trade-Einschätzung: Entscheidungskategorie und nachvollziehbare Begründung
+| Tabelle | Felder | Eindeutig |
+| --- | --- | --- |
+| `runs` | id, started\_at, finished\_at, status, equity, error | id |
+| `signals` | id, run\_id, symbol, candle\_close\_time, action, reason, price, atr | symbol + candle\_close\_time |
+| `orders` | id, position\_id, client\_order\_id, binance\_id, type, status, qty, price, fee, created\_at | client\_order\_id |
+| `positions` | id, signal\_id, symbol, mode, state, qty, entry\_price, stop\_price, target\_price, exit\_price, pnl, opened\_at, closed\_at | signal\_id |
+| `day_start` | date, mode, equity | date + mode |
 
-Das endgültige Schema ist vor der Laufzeitimplementierung mit den vorhandenen API-Modellen abzugleichen.
+Zustände einer Position: `PENDING`, `OPEN`, `PROTECTED`, `CLOSED`, `UNKNOWN`, `FAILED`.
 
-## Phasen und Nicht-Ziele
+## 6. Orders, Fehlerfälle, Sicherheit
 
-### Phase 1 – jetzt
+**Reihenfolge beim Kauf**
 
-- Spezifikation und Datei-/Rollenstruktur erstellen.
-- Agentenregeln und Handelsstrategien ausdrücklich offenlassen.
-- Keine Änderung am Chat-Verhalten oder an Backend-/Frontend-Code.
+1. Position als `PENDING` mit eigener `client_order_id` speichern, bevor etwas gesendet wird.
+2. Market-Buy mit USDC-Betrag senden, dabei dieselbe ID mitgeben.
+3. Füllmenge, Füllpreis und Gebühr speichern: `OPEN`.
+4. Stop und Ziel berechnen, OCO setzen: `PROTECTED`.
 
-### Phase 2 – Chat-Verbindung zuverlässig machen
+`TradeExecutionService.execute()` verlangt heute Stop und Ziel schon vor dem Kauf. Er wird in zwei Methoden geteilt: `buy()` und `protect()`. Der Stop ist ein Market-Stop (`sl_limit` leer), damit er bei schnellem Fall eher ausgeführt wird.
 
-- Den nicht antwortenden Chat reproduzierbar diagnostizieren.
-- Frontend-Anfrage, Backend-Route, Konfiguration, API-Key-Verfügbarkeit, Providerantwort, Timeouts und Fehlerdarstellung prüfen.
-- Einen aussagekräftigen End-to-End-Test für eine echte oder kontrolliert gemockte Antwort ergänzen.
+| Fehlerfall | Verhalten |
+| --- | --- |
+| Keine Antwort nach dem Kauf | `UNKNOWN`; per `client_order_id` nachfragen, nie blind neu senden |
+| OCO schlägt fehl | Sofort verkaufen (vorhanden), melden |
+| Notverkauf schlägt fehl | Bot stoppt (`manual_stop`), dringende Meldung |
+| Neustart | Zuerst alle nicht geschlossenen Positionen abgleichen |
+| Binance nicht erreichbar | 3 Versuche mit Wartezeit nur beim Lesen, dann Lauf als `ERROR` |
+| Kerze fehlt oder ist alt | Coin überspringen, Grund speichern |
+| Zweiter Lauf zur selben Kerze | Eindeutiger Eintrag in `signals` verhindert Doppelkauf |
 
-### Phase 3 – lesende Ressourcen anbinden
+**Modi**
 
-- Freigegebenen Ressourcen-/Tool-Katalog definieren und Datenquellen mit Zugriffstests anbinden.
-- Aktualität, Herkunft und Berechtigungen jeder Quelle transportieren.
-- Modellantworten und Fehler in einem stabilen API-Vertrag abbilden.
+- `paper`: Live-Marktdaten, keine Orders. Startkapital 1000 USDC, Gebühr 0,1 % und Slippage 0,05 % je Seite. Treffen Stop und Ziel dieselbe Kerze, zählt der Stop.
+- `testnet`: echte Order-Aufrufe ohne echtes Geld. Die Kerzen kommen heute immer von der Live-API, die Testnet-Preise können abweichen.
+- `live`: nur mit `TRADING_MODE=live` und zusätzlich `TRADING_LIVE_CONFIRM=yes`. `USE_TESTNET` muss zum Modus passen, sonst Abbruch beim Start.
 
-### Phase 4 – Agenten ausbauen
+**Sicherheit:** API-Schlüssel nur in `.env`, ohne Auszahlungsrecht, mit IP-Beschränkung. Keine Schlüssel in Logs.
 
-- Nutzerregeln und Aufgaben je Agent ergänzen.
-- Agentenaufruf und -auswahl implementieren.
-- Strukturierte Ergebnisse, Quellenprüfung und Zusammenführung testen.
-- Erst danach Trade-Einschätzungen aktivieren; keine Ausführung von Trades.
+**Benachrichtigung:** Kauf, Verkauf mit Ergebnis, Tagesstopp, jeder Fehler und einmal täglich eine Zusammenfassung.
 
-Nicht-Ziele der aktuellen Phase sind Änderungen an Angular, Anbindung zusätzlicher Anbieter, automatische Orderausführung, Festlegung von Trading-Regeln und die Behebung des aktuellen Chat-Fehlers.
+**Neue API-Routen**
 
-## Abnahmekriterien für Phase 1
+| Route | Liefert |
+| --- | --- |
+| `GET /api/bot/status` | Modus, letzter Lauf, nächster Lauf, Stoppgrund |
+| `GET /api/bot/runs` | Letzte Läufe mit Signalen und Gründen |
+| `GET /api/positions` | Offene und geschlossene Positionen |
 
-- Eine zentrale Agenten-Übersicht beschreibt Dateikonvention und Status der Definitionen.
-- Hauptagent und News-, Technik-, Strategie- und Risiko-Subagent haben jeweils eine eigene Markdown-Datei.
-- Jede Datei ist als Entwurf/Platzhalter erkennbar und enthält keine erfundenen Strategieparameter oder ausführbaren Handelsregeln.
-- Die Spezifikation trennt Phase 1 klar von Chat-Diagnose, Laufzeitintegration und späteren Trade-Einschätzungen.
-- Es wurden keine Programmdateien verändert.
+Vorhandene Routen für manuellen Stopp und Start bleiben. Ein Stopp verhindert Käufe; Abgleich und OCOs laufen weiter.
+
+## 7. Umsetzung und Tests
+
+Arbeite die Schritte in dieser Reihenfolge ab; der nächste beginnt erst, wenn die Abnahme erfüllt ist.
+
+- [ ] **Schritt 1: Reparaturen F1 bis F6.** Abnahme: je Fehler ein Test, alle grün.
+- [ ] **Schritt 2: `indicators.py` und `strategy.py`.** Abnahme: Tests für BUY und jeden `NO_TRADE`-Grund mit festen Kerzendaten.
+- [ ] **Schritt 3: Backtest mit derselben `evaluate()`-Funktion.** Nur Long, mit Gebühren und Slippage, mindestens 12 Monate Daten. Dafür muss das Laden über 1000 Kerzen hinaus möglich werden. Abnahme: Bericht mit Ergebnis, größtem Rückgang, Anzahl Trades und Vergleich mit BTC halten.
+- [ ] **Schritt 4: `planner.py` und `store.py`.** Abnahme: Beispiel aus Abschnitt 4 ergibt 200 USDC; Limits sind getestet.
+- [ ] **Schritt 5: `PaperBroker` und neuer Stundenlauf.** Abnahme: 4 Wochen Betrieb ohne ungeklärte Fehler, jede Entscheidung nachvollziehbar.
+- [ ] **Schritt 6: Benachrichtigung und Status-Routen.** Abnahme: Testfehler erzeugt eine Telegram-Nachricht.
+- [ ] **Schritt 7: `BinanceBroker` im Testnet.** Abnahme: alle Fälle aus der Fehlertabelle mit simulierten Antworten getestet, mindestens 2 Wochen Testnet.
+- [ ] **Schritt 8: Live nur nach eigener Entscheidung.** Voraussetzung: Backtest und Paper-Ergebnis nach Kosten sind für dich vertretbar. Mit kleinem Betrag beginnen.
+
+Tests, die Orders senden könnten, nutzen immer einen nachgebauten Broker, nie echte Schlüssel.

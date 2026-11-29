@@ -19,7 +19,8 @@ RUN npm run build
 FROM nginx:alpine AS production
 
 # Copy built assets from builder
-COPY --from=builder /app/dist/ /usr/share/nginx/html/
+COPY --from=builder /app/dist/angular/browser/ /usr/share/nginx/html/
+COPY nginx.conf /etc/nginx/conf.d/default.conf
 
 # Expose port 80 for nginx
 EXPOSE 80

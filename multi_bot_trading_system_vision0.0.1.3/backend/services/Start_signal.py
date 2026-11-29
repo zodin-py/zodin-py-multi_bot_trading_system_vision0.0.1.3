@@ -192,10 +192,16 @@ class RiskManager:
         reasons = []
         if usdc_balance < float(getattr(config.config, "RISK_USDC_STOP", 25.0)):
             reasons.append(f"USDC-Wallet-Bestand {usdc_balance:.2f} USDC ist kleiner als 25.00 USDC")
-        if profit_percent > float(getattr(config.config, "RISK_DAILY_PROFIT_STOP_PERCENT", 6.0)):
-            reasons.append(f"Tagesgewinn {profit_percent:.2f}% ist größer als 6.00%")
-        if loss_percent > float(getattr(config.config, "RISK_DAILY_LOSS_STOP_PERCENT", 3.0)):
-            reasons.append(f"Tagesverlust {loss_percent:.2f}% ist größer als 3.00%")
+        profit_limit = float(getattr(config.config, "RISK_DAILY_PROFIT_STOP_PERCENT", 6.0))
+        loss_limit = float(getattr(config.config, "RISK_DAILY_LOSS_STOP_PERCENT", 3.0))
+        if profit_percent >= profit_limit:
+            reasons.append(
+                f"Tagesgewinn {profit_percent:.2f}% hat das Limit von {profit_limit:.2f}% erreicht"
+            )
+        if loss_percent >= loss_limit:
+            reasons.append(
+                f"Tagesverlust {loss_percent:.2f}% hat das Limit von {loss_limit:.2f}% erreicht"
+            )
 
         if reasons:
             state.update({"status": "STOPPED", "manual_stop": False, "stop_until": today, "stop_reasons": reasons})

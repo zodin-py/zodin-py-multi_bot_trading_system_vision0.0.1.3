@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 import ccxt
@@ -79,3 +80,37 @@ def test_wallet_propagates_authentication_errors(mock_binance):
 
     with pytest.raises(ccxt.AuthenticationError):
         WalletService().get_wallet_sync()
+
+
+@patch('backend.services.wallet_service.config.BINANCE_API_KEY', 'test-key')
+@patch('backend.services.wallet_service.config.BINANCE_SECRET_KEY', 'test-secret')
+@patch('backend.services.wallet_service.ccxt.binance')
+def test_wallet_retries_transient_network_failure(mock_binance, monkeypatch):
+    exchange = mock_binance.return_value
+    exchange.fetch_balance.side_effect = [
+        ccxt.NetworkError('temporary network failure'),
+        {'info': {}, 'USDC': {'free': 25, 'total': 25}},
+    ]
+    monkeypatch.setattr(time, 'sleep', lambda _seconds: None)
+
+    wallet = WalletService().get_wallet_sync()
+
+    assert 'error' not in wallet
+    assert wallet['total_usdt'] == 25
+    assert exchange.fetch_balance.call_count == 2
+    assert exchange.load_time_difference.call_count == 2
+
+
+@patch('backend.services.wallet_service.config.BINANCE_API_KEY', 'test-key')
+@patch('backend.services.wallet_service.config.BINANCE_SECRET_KEY', 'test-secret')
+@patch('backend.services.wallet_service.ccxt.binance')
+def test_wallet_reports_network_error_after_retry_limit(mock_binance, monkeypatch):
+    exchange = mock_binance.return_value
+    exchange.fetch_balance.side_effect = ccxt.NetworkError('network unavailable')
+    monkeypatch.setattr(time, 'sleep', lambda _seconds: None)
+
+    wallet = WalletService().get_wallet_sync()
+
+    assert wallet['error'] == 'Wallet fetch failed: NetworkError'
+    assert exchange.fetch_balance.call_count == 3
+    assert exchange.load_time_difference.call_count == 3

@@ -13,6 +13,7 @@ def _api_only_module():
 
 def test_rag_api_exposes_sync_sources_chat_and_analysis(monkeypatch):
     api_only = _api_only_module()
+    monkeypatch.setattr(api_only.config.config, "API_TOKEN", "test-token")
     service = api_only.rag_service
     citation = {
         "source_file": "facts.json",
@@ -44,13 +45,17 @@ def test_rag_api_exposes_sync_sources_chat_and_analysis(monkeypatch):
     })
     client = api_only.app.test_client()
 
-    sync = client.post("/api/rag/sync", json={})
+    sync = client.post(
+        "/api/rag/sync",
+        json={},
+        headers={"X-API-Token": "test-token"},
+    )
     sources = client.get("/api/rag/sources")
     chat = client.post("/api/rag/chat", json={
         "question": "Question",
         "history": [],
         "top_k": 5,
-    })
+    }, headers={"X-API-Token": "test-token"})
     analysis = client.get("/api/rag/analysis/request-1")
 
     assert sync.status_code == 200
@@ -77,12 +82,14 @@ def test_rag_status_includes_vector_statistics(monkeypatch):
     }
 
 
-def test_rag_chat_rejects_invalid_history():
+def test_rag_chat_rejects_invalid_history(monkeypatch):
     api_only = _api_only_module()
+    monkeypatch.setattr(api_only.config.config, "API_TOKEN", "test-token")
 
     response = api_only.app.test_client().post(
         "/api/rag/chat",
         json={"question": "Question", "history": [{"role": "system", "content": "x"}]},
+        headers={"X-API-Token": "test-token"},
     )
 
     assert response.status_code == 400

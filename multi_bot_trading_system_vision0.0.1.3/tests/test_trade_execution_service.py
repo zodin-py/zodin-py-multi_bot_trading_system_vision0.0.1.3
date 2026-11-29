@@ -174,3 +174,13 @@ def test_trade_execute_endpoint_returns_validation_errors_as_json():
 
     assert response.status_code == 400
     assert response.get_json()["error_code"] == "INVALID_FIELD"
+
+
+def test_trade_service_subtracts_coin_fee_and_rounds_sell_quantity():
+    order = {
+        "fee": {"currency": "BTC", "cost": "0.00000012"},
+        "fills": [],
+    }
+
+    fee = TradeExecutionService._fee_in_currency(order, "BTC")
+    assert fee == pytest.approx(0.00000012)

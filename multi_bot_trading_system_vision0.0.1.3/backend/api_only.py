@@ -28,6 +28,7 @@ from backend import config
 from backend.services.indicators_service import IndicatorService
 from backend.services.price_service import PriceService
 from backend.hourly_trading_manager import HourlyTradingManager
+from backend.services.Start_signal import berlin_now
 from backend.api.trade_endpoints import trade_api
 from backend.analyzers.engine import AnalysisEngine
 from backend.analyzers.registry import AnalyzerRegistry
@@ -60,6 +61,21 @@ ANGULAR_DIST = os.path.join(
 CORS(app, origins=["http://localhost:5000", "http://127.0.0.1:5000",
                    "http://localhost:4200", "http://127.0.0.1:4200"])
 app.register_blueprint(trade_api)
+
+
+@app.before_request
+def require_api_token_for_post_requests():
+    if request.method != "POST":
+        return None
+    if request.endpoint == "api_coin_select":
+        return None
+    expected = str(getattr(config.config, "API_TOKEN", "")).strip()
+    if not expected:
+        return jsonify({"status": "ERROR", "error": "API token is not configured"}), 503
+    if request.headers.get("X-API-Token") != expected:
+        return jsonify({"status": "ERROR", "error": "Unauthorized"}), 401
+    return None
+
 swagger_ui = get_swaggerui_blueprint(
     "/docs",
     "/openapi.json",
@@ -262,8 +278,10 @@ def api_wallet():
     try:
         wallet_service = WalletService()
         result = wallet_service.get_wallet_sync()
-        if result is None or 'error' in result:
+        if result is None:
             return jsonify({"error": "Could not fetch wallet", "data": None}), 502
+        if 'error' in result:
+            return jsonify({"error": result['error'], "data": None}), 502
         return jsonify(result)
     except ValueError as e:
         # API keys not configured
@@ -649,6 +667,45 @@ def api_risk_status():
     return jsonify(hourly_trading_manager.risk_manager.state_store.load())
 
 
+@app.route('/api/bot/status')
+def api_bot_status():
+    """Return trading mode, recent execution, next schedule and stop reason."""
+    state = hourly_trading_manager.risk_manager.state_store.load()
+    latest_run = hourly_trading_manager.trading_store.latest_run()
+    next_run = hourly_trading_manager.next_full_hour_plus_grace(
+        berlin_now()
+    )
+    return jsonify({
+        "mode": str(getattr(config.config, "TRADING_MODE", "paper")).lower(),
+        "last_run": latest_run,
+        "next_run": next_run.isoformat(),
+        "stop_reason": state.get("stop_reasons", []),
+        "status": state.get("status", "RUNNING"),
+    })
+
+
+@app.route('/api/bot/runs')
+def api_bot_runs():
+    """Return recent hourly runs with their recorded signal reasons."""
+    try:
+        limit = max(1, min(int(request.args.get("limit", 20)), 100))
+    except (TypeError, ValueError):
+        return jsonify({"error": "limit must be an integer between 1 and 100"}), 400
+    return jsonify({"runs": hourly_trading_manager.trading_store.recent_runs(limit)})
+
+
+@app.route('/api/positions')
+def api_positions():
+    """Return recent open and closed positions."""
+    try:
+        limit = max(1, min(int(request.args.get("limit", 100)), 500))
+    except (TypeError, ValueError):
+        return jsonify({"error": "limit must be an integer between 1 and 500"}), 400
+    return jsonify({
+        "positions": hourly_trading_manager.trading_store.list_positions(limit),
+    })
+
+
 @app.route('/api/hourly/run', methods=['POST'])
 def api_hourly_run():
     """Run the hourly trading manager once, protected against overlap."""
@@ -727,7 +784,12 @@ def serve_angular(path: str):
 if __name__ == '__main__':
     logger.info("Starting API-only server (WebSocket price feed)…")
     try:
-        app.run(debug=False, host='0.0.0.0', port=config.DASHBOARD_PORT, use_reloader=False)
+        app.run(
+            debug=False,
+            host=config.DASHBOARD_HOST,
+            port=config.DASHBOARD_PORT,
+            use_reloader=False,
+        )
     finally:
         hourly_trading_manager.stop()
         PriceService.stop()

@@ -55,7 +55,8 @@ def test_trade_history_fetches_live_spot_fills_for_configured_pairs(monkeypatch)
 
     trades = TradeHistoryService().get_trade_history_sync(limit=1)
 
-    exchange.set_sandbox_mode.assert_called_once_with(False)
+    from backend import config
+    exchange.set_sandbox_mode.assert_called_once_with(config.USE_TESTNET)
     exchange.load_time_difference.assert_called_once_with()
     assert exchange.fetch_my_trades.call_args_list[0].args == ('BTC/USDC',)
     assert exchange.fetch_my_trades.call_args_list[0].kwargs == {'limit': 1}

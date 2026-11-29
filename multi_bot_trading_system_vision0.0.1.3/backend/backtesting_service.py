@@ -67,6 +67,96 @@ def validate_candles(candles: Iterable[Dict[str, Any]]) -> tuple[List[Dict[str, 
     return validated, issues
 
 
+def run_hourly_long_backtest(
+    candles_1h: Iterable[Dict[str, Any]],
+    candles_4h: Iterable[Dict[str, Any]],
+    initial_capital: float,
+    commission: float,
+    slippage: float,
+) -> Dict[str, Any]:
+    """Run the spec strategy on closed candles, using long-only stop precedence."""
+    from backend.trading.strategy import evaluate
+
+    hourly = sorted(validate_candles(candles_1h)[0], key=lambda candle: candle["open_time"])
+    four_hour = sorted(validate_candles(candles_4h)[0], key=lambda candle: candle["open_time"])
+    if len(hourly) < 500 or len(four_hour) < 500:
+        raise ValueError("NOT_ENOUGH_CANDLE_DATA")
+
+    equity = float(initial_capital)
+    peak = equity
+    maximum_drawdown = 0.0
+    trade_count = 0
+    position = None
+
+    for index in range(499, len(hourly) - 1):
+        current_close_time = hourly[index]["close_time"]
+        hourly_window = hourly[max(0, index - 499):index + 1]
+        four_hour_window = [
+            candle for candle in four_hour
+            if candle["close_time"] <= current_close_time
+        ][-500:]
+
+        if position is not None:
+            candle = hourly[index + 1]
+            exit_price = None
+            if candle["low"] <= position["stop"]:
+                exit_price = position["stop"]
+            elif candle["high"] >= position["target"]:
+                exit_price = position["target"]
+            if exit_price is not None:
+                exit_fill = exit_price * (1 - slippage)
+                proceeds = position["qty"] * exit_fill
+                equity = proceeds - proceeds * commission
+                position = None
+                trade_count += 1
+            peak = max(peak, equity)
+            maximum_drawdown = max(maximum_drawdown, (peak - equity) / peak * 100)
+            continue
+
+        signal = evaluate("BTCUSDC", hourly_window, four_hour_window)
+        if signal.action != "BUY" or signal.atr is None:
+            continue
+
+        stop_distance = 1.5 * signal.atr
+        stop_pct = stop_distance / signal.price
+        if stop_pct < 0.008 or stop_pct > 0.05:
+            continue
+
+        entry_candle = hourly[index + 1]
+        entry_fill = float(entry_candle["open"]) * (1 + slippage)
+        stop_distance = 1.5 * signal.atr
+        stop = entry_fill - stop_distance
+        target = entry_fill + 2 * stop_distance
+        position_value = min(equity * 0.20, equity)
+        position_cost = position_value * (1 + commission)
+        if position_cost > equity:
+            continue
+        qty = position_value / entry_fill
+        equity -= position_cost
+        position = {"qty": qty, "stop": stop, "target": target}
+
+    if position is not None:
+        exit_fill = float(hourly[-1]["close"]) * (1 - slippage)
+        proceeds = position["qty"] * exit_fill
+        equity += proceeds - proceeds * commission
+        position = None
+        trade_count += 1
+
+    btc_first = float(hourly[0]["close"])
+    btc_last = float(hourly[-1]["close"])
+    btc_hold_return_pct = (btc_last / btc_first - 1) * 100
+    return {
+        "initial_capital": initial_capital,
+        "final_capital": equity,
+        "net_profit_pct": (equity / initial_capital - 1) * 100,
+        "maximum_drawdown": maximum_drawdown,
+        "total_trades": trade_count,
+        "btc_hold_return_pct": btc_hold_return_pct,
+        "commission": commission,
+        "slippage": slippage,
+    }
+
+
 class RsiBacktestStrategy(Strategy):
     """Adapter for the existing Wilder RSI implementation."""
 
@@ -122,18 +212,29 @@ class BacktestManager:
     def catalog(self) -> Dict[str, Any]:
         return {
             "success": True,
-            "strategies": [{
-                "id": "strategy.rsi",
-                "name": "RSI",
-                "description": "Adapter for the existing Wilder RSI analyzer",
-                "default_config": {
-                    "length": 14,
-                    "overbought": 70,
-                    "oversold": 30,
-                    "stop_loss_pct": 2.0,
-                    "take_profit_pct": 4.0,
+            "strategies": [
+                {
+                    "id": "strategy.hourly-long",
+                    "name": "Stündlicher LONG",
+                    "description": "EMA 200 4h, MACD 1h, EMA 20 1h und RSI 14 1h",
+                    "default_config": {
+                        "commission": 0.001,
+                        "slippage": 0.0005,
+                    },
                 },
-            }],
+                {
+                    "id": "strategy.rsi",
+                    "name": "RSI",
+                    "description": "Adapter for the existing Wilder RSI analyzer",
+                    "default_config": {
+                        "length": 14,
+                        "overbought": 70,
+                        "oversold": 30,
+                        "stop_loss_pct": 2.0,
+                        "take_profit_pct": 4.0,
+                    },
+                },
+            ],
         }
 
     def start(self, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -192,12 +293,69 @@ class BacktestManager:
     def _run(self, backtest_id: str, request: Dict[str, Any]) -> None:
         try:
             from backend.candles.manager import load_candles
+            from backend.candles.manager import fetch_historical_candles_range
 
             symbol = str(request["symbol"])
             timeframe = str(request["timeframe"])
             strategy_id = str(request["strategy_id"])
-            if strategy_id != "strategy.rsi":
+            if strategy_id not in {"strategy.rsi", "strategy.hourly-long"}:
                 raise ValueError("UNKNOWN_STRATEGY")
+
+            if strategy_id == "strategy.hourly-long":
+                now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+                end_time = int(request.get("end_time") or now_ms)
+                start_time = int(request.get("start_time") or (end_time - 366 * 24 * 60 * 60 * 1000))
+                if end_time - start_time < 365 * 24 * 60 * 60 * 1000:
+                    raise ValueError("NOT_ENOUGH_CANDLE_DATA")
+
+                candles_1h, error_1h = fetch_historical_candles_range(
+                    symbol, "1h", start_time, end_time
+                )
+                candles_4h, error_4h = fetch_historical_candles_range(
+                    symbol, "4h", start_time, end_time
+                )
+                if error_1h or error_4h:
+                    raise ValueError("BACKTEST_FAILED")
+
+                initial_capital = float(request.get("initial_capital", 10000))
+                commission = float(request.get("commission", 0.001))
+                slippage = float(request.get("slippage", 0.0005))
+                if initial_capital <= 0 or commission < 0 or slippage < 0:
+                    raise ValueError("INVALID_BACKTEST_CONFIG")
+
+                report = run_hourly_long_backtest(
+                    candles_1h,
+                    candles_4h,
+                    initial_capital,
+                    commission,
+                    slippage,
+                )
+                record = {
+                    "backtest_id": backtest_id,
+                    "status": "completed",
+                    "created_at": _utc_now(),
+                    "symbol": symbol,
+                    "timeframe": "1h",
+                    "strategy_id": strategy_id,
+                    "strategy_params": {
+                        "commission": commission,
+                        "slippage": slippage,
+                    },
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "initial_capital": initial_capital,
+                    "commission": commission,
+                    "slippage": slippage,
+                    "validation_issues": [],
+                    "results": report,
+                    "trades": [],
+                    "equity_curve": [],
+                }
+                path = BACKTEST_DIR / f"{backtest_id}.json"
+                path.write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
+                with self._lock:
+                    self._jobs[backtest_id] = record
+                return
 
             candle_data, loaded = load_candles(symbol, timeframe)
             if not loaded:

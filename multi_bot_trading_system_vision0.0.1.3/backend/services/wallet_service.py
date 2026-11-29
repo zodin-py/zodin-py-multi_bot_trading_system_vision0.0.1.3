@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -15,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 class WalletService:
     """Fetches Binance Spot wallet balances (read-only, requires API keys)."""
+
+    _NETWORK_ATTEMPTS = 3
 
     def __init__(self) -> None:
         self._exchange: Optional[ccxt.binance] = None
@@ -54,8 +57,7 @@ class WalletService:
         }
         """
         try:
-            self.exchange.load_time_difference()
-            balances = self.exchange.fetch_balance()
+            balances = self._fetch_balance_with_retry()
             result: Dict[str, Any] = {
                 'balances': [],
                 'total_usdt': 0.0,
@@ -126,5 +128,22 @@ class WalletService:
                 'balances': [],
                 'total_usdt': 0.0,
                 'timestamp': datetime.now(tz=timezone.utc).isoformat(),
-                'error': 'Wallet fetch failed',
+                'error': f'Wallet fetch failed: {type(e).__name__}',
             }
+
+    def _fetch_balance_with_retry(self) -> Dict[str, Any]:
+        for attempt in range(self._NETWORK_ATTEMPTS):
+            try:
+                self.exchange.load_time_difference()
+                return self.exchange.fetch_balance()
+            except ccxt.NetworkError:
+                if attempt == self._NETWORK_ATTEMPTS - 1:
+                    raise
+                delay = 0.5 * (2 ** attempt)
+                logger.warning(
+                    'Temporary Binance wallet network failure; retrying attempt %s/%s',
+                    attempt + 1,
+                    self._NETWORK_ATTEMPTS,
+                )
+                time.sleep(delay)
+        raise RuntimeError('Wallet balance retry loop ended unexpectedly')

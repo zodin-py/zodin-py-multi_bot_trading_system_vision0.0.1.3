@@ -403,7 +403,9 @@ def fetch_historical_candles(
     symbol: str,
     timeframe: str,
     limit: int = 1000,
-    server_time: int | None = None
+    server_time: int | None = None,
+    start_time: int | None = None,
+    end_time: int | None = None,
 ) -> Tuple[List[Dict[str, Any]], str | None]:
     """Fetch historical candlestick data from Binance API.
 
@@ -427,7 +429,12 @@ def fetch_historical_candles(
     base_url = 'https://testnet.binance.vision' if server_time is None else None
 
     # Binance public kline/candlestick endpoint
-    url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval={timeframe}&limit={limit}"
+    params = [f"symbol={symbol}", f"interval={timeframe}", f"limit={limit}"]
+    if start_time is not None:
+        params.append(f"startTime={int(start_time)}")
+    if end_time is not None:
+        params.append(f"endTime={int(end_time)}")
+    url = "https://api.binance.com/api/v3/klines?" + "&".join(params)
 
     try:
         request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -472,6 +479,45 @@ def fetch_historical_candles(
 
     logger.info(f"Fetched {len(candles)} valid candles for {symbol}/{timeframe}")
     return candles, None
+
+
+def fetch_historical_candles_range(
+    symbol: str,
+    timeframe: str,
+    start_time: int,
+    end_time: int,
+) -> Tuple[List[Dict[str, Any]], str | None]:
+    """Fetch more than 1000 candles by paging Binance klines."""
+    all_candles: list[dict[str, Any]] = []
+    cursor = start_time
+    while cursor < end_time:
+        candles, error = fetch_historical_candles(
+            symbol,
+            timeframe,
+            limit=1000,
+            server_time=end_time,
+            start_time=cursor,
+            end_time=end_time,
+        )
+        if error:
+            return [], error
+        if not candles:
+            break
+
+        newest_open = cursor
+        for candle in candles:
+            open_time = int(candle["open_time"])
+            if open_time not in {int(existing["open_time"]) for existing in all_candles}:
+                all_candles.append(candle)
+            newest_open = max(newest_open, open_time)
+
+        if newest_open <= cursor:
+            break
+        interval_ms = {"1h": 3_600_000, "4h": 14_400_000}.get(timeframe)
+        cursor = newest_open + (interval_ms or 1)
+
+    all_candles.sort(key=lambda candle: candle["open_time"])
+    return all_candles, None
 
 
 def update_candle_data(symbol: str, timeframe: str, server_time: int | None = None) -> Dict[str, Any]:

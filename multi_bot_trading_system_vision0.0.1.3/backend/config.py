@@ -31,6 +31,11 @@ class TradingConfig(BaseSettings):
     BINANCE_SECRET_KEY: str = Field(default='', repr=False, description='Binance Secret Key')
 
     USE_TESTNET: bool = Field(default=True, description='Use Binance Testnet')
+    TRADING_MODE: str = Field(default='paper', description='paper, testnet, or live')
+    TRADING_LIVE_CONFIRM: str = Field(default='', repr=False)
+    API_TOKEN: str = Field(default='', repr=False, description='Local API write-token')
+    TELEGRAM_BOT_TOKEN: str = Field(default='', repr=False)
+    TELEGRAM_CHAT_ID: str = Field(default='', repr=False)
 
     # ==================== CCXT / DATENLAYER ====================
     CCXT_RATE_LIMIT: int = Field(default=1000, description='Base interval in ms for ccxt rate limiting')
@@ -39,9 +44,13 @@ class TradingConfig(BaseSettings):
     # Minimal coin list for lookup validation
     COINS: List[str] = Field(
         default=[
-            'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'ADAUSDT', 'BNBUSDT', 'XRPUSDT', 'LTCUSDT', 'DOTUSDT', 'DOGEUSDT', 'AVAXUSDT',
+            'BTCUSDC', 'ETHUSDC', 'SOLUSDC', 'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'ADAUSDT', 'BNBUSDT', 'XRPUSDT', 'LTCUSDT', 'DOTUSDT', 'DOGEUSDT', 'AVAXUSDT',
         ],
         description='List of supported trading symbols'
+    )
+    TRADE_COINS: List[str] = Field(
+        default=['BTCUSDC', 'ETHUSDC', 'SOLUSDC'],
+        description='Coins used by the hourly USDC trading strategy',
     )
 
     TIMEFRAMES: Dict[str, str] = Field(
@@ -60,10 +69,16 @@ class TradingConfig(BaseSettings):
     RISK_USDC_STOP: float = Field(default=25.0)
     RISK_DAILY_PROFIT_STOP_PERCENT: float = Field(default=6.0)
     RISK_DAILY_LOSS_STOP_PERCENT: float = Field(default=3.0)
+    RISK_PER_TRADE_PERCENT: float = Field(default=0.5)
+    MAX_POSITION_PERCENT: float = Field(default=20.0)
+    MAX_OPEN_POSITIONS: int = Field(default=3)
+    COOLDOWN_HOURS: int = Field(default=4)
+    BINANCE_MIN_NOTIONAL_USDC: float = Field(default=5.0)
 
     # ==================== SERVER / PORTS ====================
     API_PORT: int = Field(default=8000, description='FastAPI REST server port')
     DASHBOARD_PORT: int = Field(default=5000, description='Flask dashboard port')
+    DASHBOARD_HOST: str = Field(default='127.0.0.1', description='Flask bind address')
 
     # ==================== INDICATOR PARAMETERS ====================
     INDICATOR_PARAMS: Dict[str, Any] = Field(
@@ -146,6 +161,7 @@ TRADE_COOLDOWN_SEC: int = config.TRADE_COOLDOWN_SEC if hasattr(config, 'TRADE_CO
 DYNAMIC_SL_TP_ENABLED: bool = config.DYNAMIC_SL_TP_ENABLED if hasattr(config, 'DYNAMIC_SL_TP_ENABLED') else True
 API_PORT: int = config.API_PORT
 DASHBOARD_PORT: int = config.DASHBOARD_PORT
+DASHBOARD_HOST: str = config.DASHBOARD_HOST
 BOT_WEIGHTS: Dict[str, float] = config.BOT_WEIGHTS if hasattr(config, 'BOT_WEIGHTS') else {}
 INDICATOR_PARAMS: Dict[str, Any] = config.INDICATOR_PARAMS
 SIGNAL_THRESHOLDS: Dict[str, int] = config.SIGNAL_THRESHOLDS if hasattr(config, 'SIGNAL_THRESHOLDS') else {}
@@ -158,7 +174,16 @@ HOURLY_INTERVAL_SECONDS: int = config.HOURLY_INTERVAL_SECONDS
 RISK_USDC_STOP: float = config.RISK_USDC_STOP
 RISK_DAILY_PROFIT_STOP_PERCENT: float = config.RISK_DAILY_PROFIT_STOP_PERCENT
 RISK_DAILY_LOSS_STOP_PERCENT: float = config.RISK_DAILY_LOSS_STOP_PERCENT
+RISK_PER_TRADE_PERCENT: float = config.RISK_PER_TRADE_PERCENT
+MAX_POSITION_PERCENT: float = config.MAX_POSITION_PERCENT
+MAX_OPEN_POSITIONS: int = config.MAX_OPEN_POSITIONS
+COOLDOWN_HOURS: int = config.COOLDOWN_HOURS
+BINANCE_MIN_NOTIONAL_USDC: float = config.BINANCE_MIN_NOTIONAL_USDC
+TRADING_MODE: str = config.TRADING_MODE
+TRADING_LIVE_CONFIRM: str = config.TRADING_LIVE_CONFIRM
+API_TOKEN: str = config.API_TOKEN
 COINS: List[str] = config.COINS
+TRADE_COINS: List[str] = config.TRADE_COINS
 TIMEFRAMES: Dict[str, str] = config.TIMEFRAMES
 DEFAULT_QUOTE: str = config.DEFAULT_QUOTE
 
@@ -185,6 +210,7 @@ __all__ = [
     'DYNAMIC_SL_TP_ENABLED',
     'API_PORT',
     'DASHBOARD_PORT',
+    'DASHBOARD_HOST',
     'BOT_WEIGHTS',
     'INDICATOR_PARAMS',
     'SIGNAL_THRESHOLDS',
@@ -197,6 +223,15 @@ __all__ = [
     'RISK_USDC_STOP',
     'RISK_DAILY_PROFIT_STOP_PERCENT',
     'RISK_DAILY_LOSS_STOP_PERCENT',
+    'RISK_PER_TRADE_PERCENT',
+    'MAX_POSITION_PERCENT',
+    'MAX_OPEN_POSITIONS',
+    'COOLDOWN_HOURS',
+    'BINANCE_MIN_NOTIONAL_USDC',
+    'TRADING_MODE',
+    'TRADING_LIVE_CONFIRM',
+    'API_TOKEN',
     'COINS',
+    'TRADE_COINS',
     'TIMEFRAMES',
 ]
